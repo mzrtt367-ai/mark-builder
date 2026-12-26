@@ -195,6 +195,8 @@ namespace Mark
         static (bool, string) LongReply()
         {
             var cfg = Config.Load();
+            if (string.IsNullOrWhiteSpace(cfg.KeyGemini))
+                return (false, "no Gemini key inside the test process - build the tests with -p:MarkGeminiKey=\"...\"");
             var live = new GeminiSession(cfg);
             long bytes = 0;
             bool ready = false, turnDone = false, interrupted = false;
