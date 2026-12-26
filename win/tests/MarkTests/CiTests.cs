@@ -58,6 +58,7 @@ namespace Mark
             Check("resampler and noise filter still reconstruct a tone", FilterIdentity);
             Check("a long spoken reply arrives complete (audio, turnComplete, no interruption)", LongReply);
             Check("microphone capture opens and reports its processing mode", CaptureMode);
+            Check("echo guard tells Mark's own voice from a real interruption (synthetic)", EchoGuardMath);
 
             File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "tests.log"), string.Join(Environment.NewLine, Report));
             Console.WriteLine();
@@ -217,6 +218,88 @@ namespace Mark
 
             bool ok = turnDone && !interrupted && seconds > 5.0;
             return (ok, "audio " + seconds.ToString("F1") + " s, turnComplete=" + turnDone + ", interrupted=" + interrupted);
+        }
+
+
+        // Synthetic echo: no microphone needed. Mark's playback is fed into the guard, then a mic
+        // signal is built from it (delayed, attenuated, resampled) to stand in for his speaker
+        // bleeding into his laptop mic. A near-end talker is an uncorrelated tone on top.
+        static (bool, string) EchoGuardMath()
+        {
+            var rng = new Random(7);
+            const int SpkRate = 24000, SpkBlock = 2400;      // 100 ms of playback per block
+            const int Blocks = 24;
+            var played = new short[Blocks][];
+            for (int b = 0; b < Blocks; b++)
+            {
+                var blk = new short[SpkBlock];
+                for (int i = 0; i < SpkBlock; i++) blk[i] = (short)rng.Next(-9000, 9000);
+                played[b] = blk;
+            }
+
+            // what the mic would pick up at 16 kHz: playback from DelayBlocks ago, at Gain, plus noise
+            Func<int, double, int, double, short[]> micFrom = (b, gain, delay, toneAmp) =>
+            {
+                var mic = new short[800];                    // 50 ms at 16 kHz
+                for (int i = 0; i < mic.Length; i++)
+                {
+                    int off = i * 3 / 2;                     // 16 kHz -> 24 kHz position inside that block
+                    double v = (off >= 0 && off < SpkBlock) ? played[b - delay][off] : 0;
+                    double tone = toneAmp * Math.Sin(2 * Math.PI * 700.0 * i / 16000.0);
+                    double noise = rng.Next(-300, 300);
+                    mic[i] = (short)Math.Max(-32000, Math.Min(32000, v * gain + tone + noise));
+                }
+                return mic;
+            };
+
+            // 1) echo only: the guard must call every block echo and never report a barge-in
+            var g1 = new EchoGuard();
+            int calledEcho = 0, total = 0;
+            for (int b = 0; b < Blocks; b++)
+            {
+                g1.PushReference(played[b], SpkBlock, SpkRate);
+                if (b < 3) continue;                         // the delay line has to fill first
+                var mic = micFrom(b, 0.35, 3, 0);
+                g1.Update(mic, mic.Length);
+                total++;
+                if (g1.LastWasEcho) calledEcho++;
+            }
+            bool echoOk = calledEcho >= total * 9 / 10 && !g1.BargeIn;
+
+            // 2) he talks over Mark: an uncorrelated tone at a level a voice would have
+            var g2 = new EchoGuard();
+            for (int b = 0; b < Blocks; b++)
+            {
+                g2.PushReference(played[b], SpkBlock, SpkRate);
+                if (b < 3) continue;
+                var mic = micFrom(b, 0.35, 3, 6000);
+                g2.Update(mic, mic.Length);
+            }
+            bool talkOk = g2.BargeIn && !g2.LastWasEcho;
+
+            // 3) silence while Mark talks: not speech, no barge-in
+            var g3 = new EchoGuard();
+            for (int b = 0; b < Blocks; b++)
+            {
+                g3.PushReference(played[b], SpkBlock, SpkRate);
+                g3.Update(new short[800], 800);
+            }
+            bool silenceOk = g3.LastWasEcho && !g3.BargeIn;
+
+            // 4) Mark is silent and he speaks: must be a barge-in (nothing to confuse it with)
+            var g4 = new EchoGuard();
+            for (int b = 0; b < 6; b++)
+            {
+                var mic = micFrom(b, 0, 3, 6000);
+                g4.Update(mic, mic.Length);
+            }
+            bool soloOk = g4.BargeIn;
+
+            string detail = "echo " + calledEcho + "/" + total + " blocks called echo, barge-in=" + g1.BargeIn
+                          + "; talk-over barge-in=" + g2.BargeIn + " (corr " + g2.LastCorrelation.ToString("F2") + ")"
+                          + "; silence called speech=" + !g3.LastWasEcho
+                          + "; solo speech barge-in=" + g4.BargeIn;
+            return (echoOk && talkOk && silenceOk && soloOk, detail);
         }
 
         static (bool, string) CaptureMode()

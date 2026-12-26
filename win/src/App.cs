@@ -47,6 +47,8 @@ namespace Mark
         volatile bool _turnActive;      // model is generating/speaking this turn
         long _turnEndedAt;
         public long GatedBlocks, SentBlocks;
+        readonly EchoGuard _echo = new EchoGuard();
+        public EchoGuard Echo => _echo;
         public bool MicGatedNow => Cfg.HalfDuplex && (_turnActive || _spk.Speaking || (Environment.TickCount64 - _turnEndedAt) < 250);
         System.Threading.Timer _health;
 
@@ -94,6 +96,13 @@ namespace Mark
                     Log.W("gate: ignored an interrupt while half-duplex");
                     return;
                 }
+                if (_echo.LastWasEcho)
+                {
+                    // gate off: the mic is open, but what the guard just heard matches our own
+                    // playback, so this "interrupt" is Mark hearing himself
+                    Log.W("gate: ignored an interrupt that was our own voice (corr " + _echo.LastCorrelation.ToString("F2") + ")");
+                    return;
+                }
                 _spk.Flush();
             };
             _live.OnTurnComplete += () => { _turnActive = false; _turnEndedAt = Environment.TickCount64; };
@@ -101,6 +110,7 @@ namespace Mark
             _live.OnOutputText += t => { if (!string.IsNullOrWhiteSpace(t)) Log.W("MODEL: " + t); };
             _live.OnToolCalls += OnToolCalls;
 
+            _spk.OnFed += (pcm, n) => _echo.PushReference(pcm, n, _spk.Rate);
             _mic.Suppress = Cfg.NoiseSuppression;
             _mic.OnAudio += OnMicAudio;
             if (!_mic.Start(Cfg.MicDevice))
@@ -166,10 +176,16 @@ namespace Mark
         void OnMicAudio(short[] data, int count)
         {
             if (Halted || !_live.Ready) return;
+            _echo.Update(data, count);
             if (Cfg.HalfDuplex && (_turnActive || _spk.Speaking || (Environment.TickCount64 - _turnEndedAt) < 250))
             {
                 GatedBlocks++;
                 return;   // never let Mark's own voice reach the model as a barge-in
+            }
+            if (!Cfg.HalfDuplex && _echo.LastWasEcho)
+            {
+                GatedBlocks++;
+                return;   // gate off, but this block is our own playback coming back through the mic
             }
             SentBlocks++;
             var bytes = new byte[count * 2];
