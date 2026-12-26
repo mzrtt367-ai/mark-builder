@@ -9,9 +9,25 @@ name: Boot test (QEMU screenshots)
 on:
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: "Release tag whose assets are the ISO parts (private releases work)"
+        required: false
+        default: ""
+        type: string
+      parts:
+        description: "Comma-separated asset names to fetch and concatenate, in order"
+        required: false
+        default: ""
+        type: string
       iso_url:
-        description: "Direct https URL of the ISO to boot (filebin or any direct link)"
-        required: true
+        description: "Or a single direct https URL of the whole ISO"
+        required: false
+        default: ""
+        type: string
+      expected_md5:
+        description: "md5 the assembled ISO must have (checked before booting)"
+        required: false
+        default: ""
         type: string
       capture_minutes:
         description: "How many minutes of boot to capture"
@@ -42,15 +58,27 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Check the ISO URL
+      - name: Check the inputs
         shell: pwsh
         env:
           ISO_URL: ${{ inputs.iso_url }}
+          PARTS: ${{ inputs.parts }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          EXPECTED_MD5: ${{ inputs.expected_md5 }}
         run: |
-          if ($env:ISO_URL -notmatch '^https://') {
+          if ([string]::IsNullOrWhiteSpace($env:PARTS) -and [string]::IsNullOrWhiteSpace($env:ISO_URL)) {
+            throw "Give either parts (asset names on a release) or iso_url."
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:PARTS) -and [string]::IsNullOrWhiteSpace($env:RELEASE_TAG)) {
+            throw "parts was given without release_tag."
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:ISO_URL) -and $env:ISO_URL -notmatch '^https://') {
             throw "iso_url must start with https://"
           }
           "ISO_URL=$env:ISO_URL" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PARTS=$env:PARTS" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_TAG=$env:RELEASE_TAG" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "EXPECTED_MD5=$env:EXPECTED_MD5" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Install QEMU
         shell: pwsh
@@ -63,14 +91,48 @@ jobs:
           $qemu | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           & "$qemu\qemu-system-x86_64.exe" --version
 
-      - name: Download the ISO
+      - name: Fetch the ISO (single URL or release parts)
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ProgressPreference = 'SilentlyContinue'
           $iso = Join-Path $env:RUNNER_TEMP 'mark-os.iso'
-          Invoke-WebRequest -Uri $env:ISO_URL -OutFile $iso -MaximumRedirection 5
+          if (-not [string]::IsNullOrWhiteSpace($env:PARTS)) {
+            $api = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/tags/$env:RELEASE_TAG"
+            $rel = Invoke-RestMethod -Uri $api -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+            $byName = @{}
+            foreach ($a in $rel.assets) { $byName[$a.name] = $a }
+            $names = $env:PARTS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+            $fs = [System.IO.File]::Create($iso)
+            try {
+              foreach ($n in $names) {
+                if (-not $byName.ContainsKey($n)) { throw "asset $n not found on release $env:RELEASE_TAG" }
+                $a = $byName[$n]
+                "part $n  $([math]::Round($a.size/1MB,1)) MB"
+                $req = [System.Net.HttpWebRequest]::Create("https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/assets/$($a.id)")
+                $req.Headers.Add('Authorization', "Bearer $env:GH_TOKEN")
+                $req.Accept = 'application/octet-stream'
+                $req.UserAgent = 'boot-test'
+                $resp = $req.GetResponse()
+                $src = $resp.GetResponseStream()
+                $src.CopyTo($fs)
+                $src.Close(); $resp.Close()
+              }
+            } finally { $fs.Close() }
+          } else {
+            Invoke-WebRequest -Uri $env:ISO_URL -OutFile $iso -MaximumRedirection 5
+          }
           $item = Get-Item $iso
           "ISO: $($item.FullName)  $([math]::Round($item.Length/1GB,2)) GB"
+          $md5 = (Get-FileHash $iso -Algorithm MD5).Hash.ToLower()
+          "md5: $md5"
+          if (-not [string]::IsNullOrWhiteSpace($env:EXPECTED_MD5)) {
+            if ($md5 -ne $env:EXPECTED_MD5.ToLower()) {
+              throw "md5 mismatch: got $md5 expected $($env:EXPECTED_MD5). Refusing to boot a corrupt image."
+            }
+            "md5 matches the expected value"
+          }
           (Get-FileHash $iso -Algorithm SHA256).Hash.ToLower() | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'iso.sha256')
           "ISO_PATH=$iso" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
