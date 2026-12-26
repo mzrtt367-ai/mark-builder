@@ -41,4 +41,21 @@
     <EmbeddedResource Include="assets\mark.ico" />
   </ItemGroup>
 
+  <PropertyGroup Condition="'$(MarkGeminiKey)' != ''">
+    <DefineConstants>$(DefineConstants);MARK_KEYS</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(MarkGeminiKey)' != ''">
+    <Compile Remove="src\BuildKeys.Default.cs" />
+  </ItemGroup>
+
+  <!-- keys come from -p:MarkGeminiKey=... (CI: repository secrets). Never committed. -->
+  <Target Name="GenerateBuildKeys" BeforeTargets="BeforeCompile" Condition="'$(MarkGeminiKey)' != ''">
+    <WriteLinesToFile File="$(IntermediateOutputPath)BuildKeys.g.cs" Overwrite="true"
+      Lines="namespace Mark { public static class BuildKeys { public const string Gemini = &quot;$(MarkGeminiKey)&quot;%3B public const string Nvidia1 = &quot;$(MarkNvidia1)&quot;%3B public const string Nvidia2 = &quot;$(MarkNvidia2)&quot;%3B public const string Github = &quot;$(MarkGithub)&quot;%3B } }" />
+    <ItemGroup>
+      <Compile Include="$(IntermediateOutputPath)BuildKeys.g.cs" />
+    </ItemGroup>
+  </Target>
+
 </Project>
