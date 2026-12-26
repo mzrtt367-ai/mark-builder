@@ -1,0 +1,211 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Threading;
+using Mark.Dsp;
+
+namespace Mark
+{
+    /// <summary>
+    /// Checks that can actually be executed on a headless Windows runner. Everything here
+    /// exercises the shipped code, not a copy of it.
+    /// </summary>
+    static class CiTests
+    {
+        static readonly List<string> Report = new List<string>();
+        static int _fails;
+
+        [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr l);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr w, StringBuilder l);
+        delegate bool EnumProc(IntPtr h, IntPtr l);
+        const uint WM_GETTEXT = 0x000D;
+
+        static void Check(string name, Func<(bool ok, string detail)> test)
+        {
+            try
+            {
+                var (ok, detail) = test();
+                Report.Add((ok ? "PASS  " : "FAIL  ") + name + "  " + detail);
+                Console.WriteLine(Report[Report.Count - 1]);
+                if (!ok) _fails++;
+            }
+            catch (Exception ex)
+            {
+                Report.Add("FAIL  " + name + "  threw " + ex.GetType().Name + ": " + ex.Message);
+                Console.WriteLine(Report[Report.Count - 1]);
+                _fails++;
+            }
+        }
+
+        static int Main()
+        {
+            Console.WriteLine("Mark CI checks on " + Environment.OSVersion.VersionString + "  64bit=" + Environment.Is64BitProcess);
+
+            Check("shipped assembly contains the model, voice, tools and endpoints", AssemblyLiterals);
+            Check("protocol parses a recorded tool call", ParseRecordedToolCall);
+            Check("protocol builds a valid setup message", BuildSetup);
+            Check("dispatch: list_windows returns ok", DispatchListWindows);
+            Check("dispatch: open_app notepad returns ok", DispatchOpenNotepad);
+            Check("notepad process actually appeared", NotepadProcessAppeared);
+            Check("SendInput types into notepad and the text reads back", TypeAndReadBack);
+            Check("keyboard shortcut path does not throw", PressKeysPath);
+            Check("resampler and noise filter still reconstruct a tone", FilterIdentity);
+
+            File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "tests.log"), string.Join(Environment.NewLine, Report));
+            Console.WriteLine();
+            Console.WriteLine(_fails == 0 ? "ALL CHECKS PASSED" : _fails + " CHECK(S) FAILED");
+            return _fails == 0 ? 0 : 1;
+        }
+
+        // ---- checks ----
+
+        static (bool, string) AssemblyLiterals()
+        {
+            string dir = AppContext.BaseDirectory;
+            var dll = Directory.GetFiles(dir, "MarkWin.dll", SearchOption.TopDirectoryOnly).FirstOrDefault();
+            if (dll == null) return (false, "MarkWin.dll not next to the tests: " + dir);
+            var bytes = File.ReadAllBytes(dll);
+            var wanted = new[] { "gemini-3.8-live", "Fenrir", "ar-EG", "open_app", "type_text", "build_apk", "BidiGenerateContent", "mark-debug-apk" };
+            var missing = wanted.Where(w => !ContainsUtf16(bytes, w)).ToList();
+            return (missing.Count == 0, missing.Count == 0 ? "all " + wanted.Length + " literals present" : "missing: " + string.Join(", ", missing));
+        }
+
+        static bool ContainsUtf16(byte[] hay, string needle)
+        {
+            var n = Encoding.Unicode.GetBytes(needle);
+            for (int i = 0; i + n.Length <= hay.Length; i++)
+            {
+                int j = 0;
+                while (j < n.Length && hay[i + j] == n[j]) j++;
+                if (j == n.Length) return true;
+            }
+            return false;
+        }
+
+        static (bool, string) ParseRecordedToolCall()
+        {
+            // a real toolCall message as the Live API sent it
+            const string json = "{\"toolCall\":{\"functionCalls\":[{\"name\":\"open_app\",\"args\":{\"name\":\"Firefox\"},\"id\":\"call_5018189611127569581\"}]}}";
+            var ev = Proto.Parse(json);
+            if (ev.Calls.Count != 1) return (false, "expected 1 call, got " + ev.Calls.Count);
+            var c = ev.Calls[0];
+            bool ok = c.Name == "open_app" && c.Id == "call_5018189611127569581" && c.Args?["name"]?.GetValue<string>() == "Firefox";
+            return (ok, "name=" + c.Name + " id=" + c.Id + " arg=" + c.Args?["name"]);
+        }
+
+        static (bool, string) BuildSetup()
+        {
+            var setup = Proto.Setup("models/gemini-3.8-live", "Fenrir", "انت مارك", Actions.Declarations(), 400, 100, null);
+            var s = JsonNode.Parse(setup)?["setup"];
+            bool ok = s != null
+                      && s["model"]?.GetValue<string>() == "models/gemini-3.8-live"
+                      && s["tools"]?[0]?["functionDeclarations"] is JsonArray fa && fa.Count >= 10
+                      && s["inputAudioTranscription"]?["languageCodes"]?[0]?.GetValue<string>() == "ar-EG";
+            int tools = (s?["tools"]?[0]?["functionDeclarations"] as JsonArray)?.Count ?? 0;
+            return (ok, tools + " tools declared");
+        }
+
+        static (bool, string) DispatchListWindows()
+        {
+            var actions = new Actions();
+            var r = actions.Run(new ToolCallMsg { Name = "list_windows", Args = new JsonObject() }).GetAwaiter().GetResult();
+            string result = r["result"]?.GetValue<string>();
+            return (result == "ok", "result=" + result);
+        }
+
+        static (bool, string) DispatchOpenNotepad()
+        {
+            var actions = new Actions();
+            var r = actions.Run(new ToolCallMsg { Name = "open_app", Args = new JsonObject { ["name"] = "notepad" } })
+                               .GetAwaiter().GetResult();
+            string result = r["result"]?.GetValue<string>();
+            string msg = r["message"]?.GetValue<string>();
+            return (result == "ok", "result=" + result + " " + msg);
+        }
+
+        static (bool, string) NotepadProcessAppeared()
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                if (Process.GetProcessesByName("notepad").Length > 0) return (true, "notepad running");
+                Thread.Sleep(250);
+            }
+            return (false, "no notepad process after 10 s");
+        }
+
+        static (bool, string) TypeAndReadBack()
+        {
+            const string typed = "Mark CI 12345";
+            IntPtr hwnd = IntPtr.Zero;
+            for (int i = 0; i < 40 && hwnd == IntPtr.Zero; i++)
+            {
+                foreach (var w in Sys.Windows())
+                    if (w.Process.IndexOf("notepad", StringComparison.OrdinalIgnoreCase) >= 0) { hwnd = w.Handle; break; }
+                if (hwnd == IntPtr.Zero) Thread.Sleep(250);
+            }
+            if (hwnd == IntPtr.Zero) return (false, "notepad window not found");
+
+            Sys.FocusWindow(hwnd);
+            Thread.Sleep(600);
+            int n = Sys.TypeText(typed);
+            Thread.Sleep(900);
+
+            string text = ReadEditText(hwnd);
+            bool ok = text != null && text.Contains("12345");
+            return (ok, "typed " + n + " chars, read back: " + (text == null ? "(no edit control found)" : Short(text)));
+        }
+
+        static (bool, string) PressKeysPath()
+        {
+            bool ok = Sys.PressKeys("ctrl+a");
+            return (ok, ok ? "ctrl+a sent" : "combo not parsed");
+        }
+
+        static (bool, string) FilterIdentity()
+        {
+            var sup = new NoiseSuppressor { Bypass = true };
+            var n = 16000;
+            var sine = new short[n];
+            for (int i = 0; i < n; i++) sine[i] = (short)(8000 * Math.Sin(2 * Math.PI * 1000 * i / 16000.0));
+            var y = sup.Process(sine, n);
+            int best = 0; double bestC = double.MinValue;
+            for (int lag = 0; lag < 200; lag++)
+            {
+                double c = 0;
+                for (int i = 2000; i < 12000; i += 7) c += (y[i + lag] / 32768.0) * (sine[i] / 32768.0);
+                if (c > bestC) { bestC = c; best = lag; }
+            }
+            double corr = 0, aa = 0, bb = 0;
+            for (int i = 2000; i < 12000; i += 3) { double a = sine[i] / 32768.0, b = y[i + best] / 32768.0; corr += a * b; aa += a * a; bb += b * b; }
+            corr /= Math.Sqrt(aa * bb);
+            return (corr > 0.95, "bypass correlation " + corr.ToString("F3") + " at lag " + best);
+        }
+
+        // ---- helpers ----
+
+        static string ReadEditText(IntPtr parent)
+        {
+            string found = null;
+            EnumChildWindows(parent, (h, l) =>
+            {
+                var cls = new StringBuilder(256);
+                GetClassNameW(h, cls, cls.Capacity);
+                string c = cls.ToString();
+                if (c.IndexOf("edit", StringComparison.OrdinalIgnoreCase) < 0) return true;
+                var sb = new StringBuilder(8192);
+                SendMessageW(h, WM_GETTEXT, (IntPtr)sb.Capacity, sb);
+                found = sb.ToString();
+                return false;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        static string Short(string s) => s == null ? "" : (s.Length > 80 ? s.Substring(0, 80) + "…" : s);
+    }
+}

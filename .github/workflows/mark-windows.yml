@@ -1,0 +1,65 @@
+name: Mark Windows
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'win/**'
+      - '.github/workflows/mark-windows.yml'
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build Mark.exe (single file, self contained)
+        run: dotnet publish win/MarkWin.csproj -c Release -r win-x64 --self-contained true -o dist
+
+      - name: Show what was built
+        run: |
+          Get-ChildItem dist | Format-Table Name,Length
+          $v = (Get-Item dist\Mark.exe).VersionInfo
+          Write-Host "Product: $($v.ProductName)  Version: $($v.FileVersion)"
+          if ($v.FileVersion -eq $null -or $v.FileVersion -eq '') { throw "Mark.exe has no version info" }
+          $len = (Get-Item dist\Mark.exe).Length
+          if ($len -lt 20000000) { throw "Mark.exe is only $len bytes - the self-contained runtime is missing" }
+
+      - name: The exe starts and initialises without crashing
+        run: |
+          $p = Start-Process -FilePath (Resolve-Path dist\Mark.exe) -ArgumentList '--ci-start' -PassThru -Wait
+          Write-Host "exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "Mark.exe --ci-start exited with $($p.ExitCode)" }
+
+      - name: Automated checks (launcher, SendInput, tool dispatch, protocol)
+        run: |
+          dotnet build win/tests/MarkTests/MarkTests.csproj -c Release
+          dotnet run --project win/tests/MarkTests/MarkTests.csproj -c Release --no-build
+          if ($LASTEXITCODE -ne 0) { throw "automated checks failed with $LASTEXITCODE" }
+
+      - name: Headless self-test (informational: no mic or speaker on a runner)
+        continue-on-error: true
+        run: |
+          & .\dist\Mark.exe --selftest --ci
+          Start-Sleep -Seconds 2
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mark-windows-results
+          path: |
+            dist/Mark.exe
+            dist/selftest.log
+            win/tests/MarkTests/bin/Release/net8.0-windows/tests.log
+          if-no-files-found: warn
+          retention-days: 14
