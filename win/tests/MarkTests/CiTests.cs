@@ -68,12 +68,15 @@ namespace Mark
         static (bool, string) AssemblyLiterals()
         {
             string dir = AppContext.BaseDirectory;
-            var dll = Directory.GetFiles(dir, "MarkWin.dll", SearchOption.TopDirectoryOnly).FirstOrDefault();
-            if (dll == null) return (false, "MarkWin.dll not next to the tests: " + dir);
+            var dll = Directory.GetFiles(dir, "Mark*.dll", SearchOption.TopDirectoryOnly)
+                               .Where(f => !Path.GetFileName(f).StartsWith("MarkTests"))
+                               .OrderByDescending(f => new FileInfo(f).Length)
+                               .FirstOrDefault();
+            if (dll == null) return (false, "the app assembly is not next to the tests: " + dir);
             var bytes = File.ReadAllBytes(dll);
             var wanted = new[] { "gemini-3.8-live", "Fenrir", "ar-EG", "open_app", "type_text", "build_apk", "BidiGenerateContent", "mark-debug-apk" };
             var missing = wanted.Where(w => !ContainsUtf16(bytes, w)).ToList();
-            return (missing.Count == 0, missing.Count == 0 ? "all " + wanted.Length + " literals present" : "missing: " + string.Join(", ", missing));
+            return (missing.Count == 0, Path.GetFileName(dll) + ": " + (missing.Count == 0 ? "all " + wanted.Length + " literals present" : "missing " + string.Join(", ", missing)));
         }
 
         static bool ContainsUtf16(byte[] hay, string needle)
