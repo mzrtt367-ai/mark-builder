@@ -44,6 +44,10 @@ namespace Mark
         long _lastConnectAttempt;
         readonly StringBuilder _heard = new StringBuilder();
         volatile bool _acting;
+        volatile bool _turnActive;      // model is generating/speaking this turn
+        long _turnEndedAt;
+        public long GatedBlocks, SentBlocks;
+        public bool MicGatedNow => Cfg.HalfDuplex && (_turnActive || _spk.Speaking || (Environment.TickCount64 - _turnEndedAt) < 250);
         System.Threading.Timer _health;
 
         public App(Config cfg)
@@ -80,8 +84,19 @@ namespace Mark
                 if (!up) { StatusLine = "الاتصال اتقطع"; }
             };
             _live.OnProblem += line => { StatusLine = line; };
-            _live.OnAudio += pcm => { _spk.Play(pcm); NoteFirstAudio(); };
-            _live.OnInterrupted += () => { _spk.Flush(); };
+            _live.OnAudio += pcm => { _turnActive = true; _spk.Play(pcm); NoteFirstAudio(); };
+            _live.OnInterrupted += () =>
+            {
+                if (Cfg.HalfDuplex)
+                {
+                    // with the mic closed during playback nothing he says can reach the server,
+                    // so an interrupt here is our own voice coming back - ignore it
+                    Log.W("gate: ignored an interrupt while half-duplex");
+                    return;
+                }
+                _spk.Flush();
+            };
+            _live.OnTurnComplete += () => { _turnActive = false; _turnEndedAt = Environment.TickCount64; };
             _live.OnInputText += OnHeard;
             _live.OnOutputText += t => { if (!string.IsNullOrWhiteSpace(t)) Log.W("MODEL: " + t); };
             _live.OnToolCalls += OnToolCalls;
@@ -151,6 +166,12 @@ namespace Mark
         void OnMicAudio(short[] data, int count)
         {
             if (Halted || !_live.Ready) return;
+            if (Cfg.HalfDuplex && (_turnActive || _spk.Speaking || (Environment.TickCount64 - _turnEndedAt) < 250))
+            {
+                GatedBlocks++;
+                return;   // never let Mark's own voice reach the model as a barge-in
+            }
+            SentBlocks++;
             var bytes = new byte[count * 2];
             Buffer.BlockCopy(data, 0, bytes, 0, bytes.Length);
             _ = _live.SendAudio(bytes);
@@ -316,6 +337,13 @@ namespace Mark
             _spk.Muted = !on;
             if (!on) _spk.Flush();
             Cfg.Save();
+        }
+
+        public void SetHalfDuplex(bool on)
+        {
+            Cfg.HalfDuplex = on;
+            Cfg.Save();
+            Log.W("half-duplex gate: " + on);
         }
 
         public void SetSuppress(bool on)

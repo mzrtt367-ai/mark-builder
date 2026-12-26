@@ -24,6 +24,7 @@ namespace Mark
         public string Voice = "Fenrir";
         public bool VoiceEnabled = true;
         public bool NoiseSuppression = true;
+        public bool HalfDuplex = true;   // do not stream the mic while Mark is talking (stops self-interruption)
         public int SilenceMs = 400;         // Gemini end-of-speech wait
         public int PrefixPadMs = 100;
         public string HotkeyStop = "Ctrl+Alt+Space";
@@ -61,6 +62,7 @@ namespace Mark
                         c.Voice = Str(node, "voice", c.Voice);
                         c.VoiceEnabled = Bool(node, "voiceEnabled", c.VoiceEnabled);
                         c.NoiseSuppression = Bool(node, "noiseSuppression", c.NoiseSuppression);
+                        c.HalfDuplex = Bool(node, "halfDuplex", c.HalfDuplex);
                         c.SilenceMs = Int(node, "silenceMs", c.SilenceMs);
                         c.PrefixPadMs = Int(node, "prefixPadMs", c.PrefixPadMs);
                         c.HotkeyStop = Str(node, "hotkeyStop", c.HotkeyStop);
@@ -87,7 +89,7 @@ namespace Mark
                 {
                     ["geminiKey"] = GeminiKey, ["nvidiaKey1"] = NvidiaKey1, ["nvidiaKey2"] = NvidiaKey2,
                     ["githubToken"] = GithubToken, ["model"] = Model, ["voice"] = Voice,
-                    ["voiceEnabled"] = VoiceEnabled, ["noiseSuppression"] = NoiseSuppression,
+                    ["voiceEnabled"] = VoiceEnabled, ["noiseSuppression"] = NoiseSuppression, ["halfDuplex"] = HalfDuplex,
                     ["silenceMs"] = SilenceMs, ["prefixPadMs"] = PrefixPadMs, ["hotkeyStop"] = HotkeyStop,
                     ["panelX"] = PanelX, ["panelY"] = PanelY, ["armed"] = Armed, ["micDevice"] = MicDevice,
                     ["githubRepo"] = GithubRepo, ["githubWorkflow"] = GithubWorkflow, ["githubArtifact"] = GithubArtifact

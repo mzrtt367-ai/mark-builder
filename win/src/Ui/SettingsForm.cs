@@ -9,7 +9,7 @@ namespace Mark
         readonly App _app;
         readonly TextBox _gemini, _nv1, _nv2, _gh, _voice, _model, _silence;
         readonly ComboBox _mic;
-        readonly CheckBox _voiceOn, _filter;
+        readonly CheckBox _voiceOn, _filter, _half;
         readonly Label _stGemini, _stMic, _stSpk;
         readonly string _maskGemini, _maskNv1, _maskNv2, _maskGh;
 
@@ -98,7 +98,9 @@ namespace Mark
             _voiceOn = new CheckBox { Text = "الصوت شغال (مارك بيتكلم)", Location = new Point(20, y), AutoSize = true, Checked = app.Cfg.VoiceEnabled, ForeColor = Color.FromArgb(200, 190, 160) };
             Controls.Add(_voiceOn); y += 28;
             _filter = new CheckBox { Text = "تنقية صوت المايك", Location = new Point(20, y), AutoSize = true, Checked = app.Cfg.NoiseSuppression, ForeColor = Color.FromArgb(200, 190, 160) };
-            Controls.Add(_filter); y += 38;
+            Controls.Add(_filter); y += 28;
+            _half = new CheckBox { Text = "ما يسمعش وهو بيتكلم (يمنع إنه يقطع كلام نفسه)", Location = new Point(20, y), AutoSize = true, Checked = app.Cfg.HalfDuplex, ForeColor = Color.FromArgb(200, 190, 160) };
+            Controls.Add(_half); y += 38;
 
             var save = new Button
             {
@@ -176,10 +178,12 @@ namespace Mark
             if (int.TryParse(_silence.Text, out int ms)) c.SilenceMs = Math.Max(200, Math.Min(2000, ms));
             c.VoiceEnabled = _voiceOn.Checked;
             c.NoiseSuppression = _filter.Checked;
+            c.HalfDuplex = _half.Checked;
             c.MicDevice = _mic.SelectedIndex - 1;
             c.Save();
             _app.SetVoice(c.VoiceEnabled);
             _app.SetSuppress(c.NoiseSuppression);
+            _app.SetHalfDuplex(c.HalfDuplex);
             Log.W("settings saved (keys not logged)");
             MessageBox.Show("اتحفظ. لو غيّرت المايك أو الموديل، اقفل مارك وافتحه تاني.", "مارك", MessageBoxButtons.OK, MessageBoxIcon.Information);
             Close();
