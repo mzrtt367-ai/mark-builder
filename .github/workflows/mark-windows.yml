@@ -46,7 +46,7 @@ jobs:
           dotnet run --project win/tests/MarkTests/MarkTests.csproj -c Release --no-build
           if ($LASTEXITCODE -ne 0) { throw "automated checks failed with $LASTEXITCODE" }
 
-      - name: Headless self-test (informational: no mic or speaker on a runner)
+      - name: "Headless self-test (informational - no mic or speaker on a runner)"
         continue-on-error: true
         run: |
           & .\dist\Mark.exe --selftest --ci
