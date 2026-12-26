@@ -8,12 +8,12 @@ namespace Mark
     /// <summary>Settings + baked-in defaults. Empty user value falls back to the built-in one.</summary>
     public sealed class Config
     {
-        // ---- baked-in defaults (replaced at build time from the key files; never logged) ----
-        public const string B_GEMINI = "AQ.Ab8RN6ILy-b4dUlXW03TFlpdqFJBVkb0fF1B0IUTk0ly4elf0g";
-        public const string B_NV1 = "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";
-        public const string B_NV2 = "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";
-        public const string B_GITHUB = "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";
-        // ------------------------------------------------------------------------------------
+        // ---- baked-in defaults, injected at build time from secrets; never in git ----
+        public const string B_GEMINI = BuildKeys.Gemini;
+        public const string B_NV1 = BuildKeys.Nvidia1;
+        public const string B_NV2 = BuildKeys.Nvidia2;
+        public const string B_GITHUB = BuildKeys.Github;
+        // ---------------------------------------------------------------------------------
 
         public string GeminiKey = "";
         public string NvidiaKey1 = "";

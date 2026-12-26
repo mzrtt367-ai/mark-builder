@@ -13,6 +13,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
 
+    env:
+      GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+      NVIDIA_KEY_1: ${{ secrets.NVIDIA_KEY_1 }}
+      NVIDIA_KEY_2: ${{ secrets.NVIDIA_KEY_2 }}
+      MARK_GH_TOKEN: ${{ secrets.MARK_GH_TOKEN }}
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -22,35 +28,60 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Build Mark.exe (single file, self contained)
-        run: dotnet publish win/MarkWin.csproj -c Release -r win-x64 --self-contained true -o dist
+      - name: Fail loudly if a key secret is missing
+        shell: pwsh
+        run: |
+          $missing = @()
+          foreach ($n in 'GEMINI_KEY','NVIDIA_KEY_1','NVIDIA_KEY_2','MARK_GH_TOKEN') {
+            $v = [Environment]::GetEnvironmentVariable($n)
+            if ([string]::IsNullOrWhiteSpace($v)) { $missing += $n }
+          }
+          if ($missing.Count -gt 0) {
+            throw "Missing repository secrets: $($missing -join ', '). Add them under Settings > Secrets and variables > Actions. Refusing to build an exe with an empty key."
+          }
+          Write-Host "all four key secrets present (values not printed)"
+
+      - name: Build Mark.exe (single file, self contained, keys injected)
+        shell: pwsh
+        run: |
+          dotnet publish win/MarkWin.csproj -c Release -r win-x64 --self-contained true -o dist `
+            -p:MarkGeminiKey="$env:GEMINI_KEY" `
+            -p:MarkNvidia1="$env:NVIDIA_KEY_1" `
+            -p:MarkNvidia2="$env:NVIDIA_KEY_2" `
+            -p:MarkGithub="$env:MARK_GH_TOKEN"
 
       - name: Show what was built
+        shell: pwsh
         run: |
           Get-ChildItem dist | Format-Table Name,Length
           $v = (Get-Item dist\Mark.exe).VersionInfo
           Write-Host "Product: $($v.ProductName)  Version: $($v.FileVersion)"
-          if ($v.FileVersion -eq $null -or $v.FileVersion -eq '') { throw "Mark.exe has no version info" }
+          if ([string]::IsNullOrWhiteSpace($v.FileVersion)) { throw "Mark.exe has no version info" }
           $len = (Get-Item dist\Mark.exe).Length
           if ($len -lt 20000000) { throw "Mark.exe is only $len bytes - the self-contained runtime is missing" }
 
       - name: The exe starts and initialises without crashing
+        shell: pwsh
         run: |
           $p = Start-Process -FilePath (Resolve-Path dist\Mark.exe) -ArgumentList '--ci-start' -PassThru -Wait
           Write-Host "exit code: $($p.ExitCode)"
           if ($p.ExitCode -ne 0) { throw "Mark.exe --ci-start exited with $($p.ExitCode)" }
 
+      - name: The injected key really reaches Gemini
+        shell: pwsh
+        run: |
+          & .\dist\Mark.exe --selftest --ci | Out-Null
+          Start-Sleep -Seconds 2
+          $log = Get-Content dist\selftest.log -Raw
+          Write-Host $log
+          if ($log -notmatch 'Gemini connect: OK') { throw "the built exe could not reach Gemini - the key did not make it into the build" }
+
       - name: Automated checks (launcher, SendInput, tool dispatch, protocol)
+        shell: pwsh
         run: |
           dotnet build win/tests/MarkTests/MarkTests.csproj -c Release
           dotnet run --project win/tests/MarkTests/MarkTests.csproj -c Release --no-build
           if ($LASTEXITCODE -ne 0) { throw "automated checks failed with $LASTEXITCODE" }
-
-      - name: "Headless self-test (informational - no mic or speaker on a runner)"
-        continue-on-error: true
-        run: |
-          & .\dist\Mark.exe --selftest --ci
-          Start-Sleep -Seconds 2
 
       - name: Upload results
         if: always()
