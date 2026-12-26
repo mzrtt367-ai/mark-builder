@@ -95,18 +95,30 @@ namespace Mark
                 try
                 {
                     _wasapi = new WasapiCapture();
-                    _wasapi.OnData += (block, n) => { lock (_lock) { if (_blocks.Count < 40) _blocks.Enqueue(block); } };
+                    int wasapiBlocks = 0;
+                    _wasapi.OnData += (block, n) => { lock (_lock) { if (_blocks.Count < 40) _blocks.Enqueue(block); } Interlocked.Increment(ref wasapiBlocks); };
                     if (_wasapi.Start())
                     {
-                        Mode = _wasapi.Mode;
-                        DeviceName = "الافتراضي";
-                        MicOpen = true;
-                        LastBlockTicks = DateTime.UtcNow.Ticks;
-                        DeviceIndex = -1;
-                        _worker = new Thread(Worker) { IsBackground = true, Priority = ThreadPriority.AboveNormal, Name = "mic" };
-                        _worker.Start();
-                        Log.W("mic: " + Mode);
-                        return true;
+                        // an opened stream that never delivers a block would leave the app deaf,
+                        // so give it 1.5 s of real audio before trusting it
+                        for (int i = 0; i < 15 && Volatile.Read(ref wasapiBlocks) == 0; i++) Thread.Sleep(100);
+                        if (Volatile.Read(ref wasapiBlocks) > 0)
+                        {
+                            Mode = _wasapi.Mode;
+                            DeviceName = "الافتراضي";
+                            MicOpen = true;
+                            LastBlockTicks = DateTime.UtcNow.Ticks;
+                            DeviceIndex = -1;
+                            _worker = new Thread(Worker) { IsBackground = true, Priority = ThreadPriority.AboveNormal, Name = "mic" };
+                            _worker.Start();
+                            Log.W("mic: " + Mode);
+                            return true;
+                        }
+                        Mode = "waveIn (WASAPI opened but sent no audio)";
+                        Log.W("mic: WASAPI opened but delivered no audio in 1.5 s, falling back to waveIn");
+                        try { _wasapi.Stop(); } catch { }
+                        _wasapi.Dispose(); _wasapi = null;
+                        lock (_lock) _blocks.Clear();
                     }
                     Mode = "waveIn (WASAPI: " + _wasapi.LastError + ")";
                     Log.W("mic: WASAPI refused (" + _wasapi.LastError + "), using waveIn");
