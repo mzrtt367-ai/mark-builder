@@ -80,15 +80,32 @@ function Send-Monitor([string]$cmd) {
 $total = [int](($CaptureMinutes * 60) / $FrameSeconds)
 Log "capturing $total frames, one every $FrameSeconds s"
 
+$prevHash = ''
+$kept = 0
+$dropped = 0
 for ($n = 0; $n -lt $total; $n++) {
   $file = Join-Path $OutDir ("frame_{0:d3}.ppm" -f $n)
-  if ($file -match ' ') { $file = '"' + $file + '"' }
-  Send-Monitor "screendump $file"
+  $arg = $file
+  if ($arg -match ' ') { $arg = '"' + $arg + '"' }
+  Send-Monitor "screendump $arg"
   if ($proc.HasExited) {
     Log "qemu exited early with code $($proc.ExitCode) after frame $n"
     break
   }
-  Start-Sleep -Seconds $FrameSeconds
+  # give qemu a moment to write the frame before hashing it
+  Start-Sleep -Seconds 1
+  if (Test-Path $file) {
+    $h = (Get-FileHash $file -Algorithm SHA256).Hash
+    if ($h -eq $prevHash) {
+      Remove-Item $file -Force
+      $dropped++
+    } else {
+      $prevHash = $h
+      $kept++
+    }
+  }
+  $rest = $FrameSeconds - 1
+  if ($rest -gt 0) { Start-Sleep -Seconds $rest }
 }
 
 Log "stopping qemu"
@@ -98,7 +115,7 @@ if (-not $proc.HasExited) { $proc.Kill() }
 try { $client.Close() } catch { }
 
 $frames = @(Get-ChildItem -Path $OutDir -Filter 'frame_*.ppm')
-Log "frames written: $($frames.Count)"
+Log "frames kept: $kept (dropped $dropped unchanged)"
 if ($frames.Count -eq 0) {
   Log "ERROR: no frames captured"
   exit 1
