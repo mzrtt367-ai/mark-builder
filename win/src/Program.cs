@@ -144,6 +144,7 @@ namespace Mark
             mic.OnAudio += (data, n) => { blocks++; double r = Dsp.Levels.Rms(data, n); if (r > peak) peak = r; };
             bool micOk = mic.Start(cfg.MicDevice);
             Line("Microphone open at 16000 Hz mono PCM16: " + micOk + " (" + mic.DeviceName + ")");
+            Line("Capture mode: " + mic.Mode);
             Thread.Sleep(1500);
             mic.Stop();
             Line("Mic blocks received in 1.5 s: " + blocks + "  (expect about 30)");

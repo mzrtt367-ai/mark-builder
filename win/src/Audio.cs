@@ -66,6 +66,8 @@ namespace Mark
         public int BlocksReceived;
         public string LastError = "";
         public string DeviceName = "";
+        public string Mode = "";
+        WasapiCapture _wasapi;
         public int DeviceIndex = -1;
 
         /// <summary>Called with 16 kHz mono PCM16, already cleaned. Runs on the audio worker thread.</summary>
@@ -86,6 +88,33 @@ namespace Mark
 
         public bool Start(int device)
         {
+            // default device: try WASAPI with the Communications category first, so Windows runs
+            // its own echo cancellation and noise suppression before our filter sees the audio
+            if (device < 0)
+            {
+                try
+                {
+                    _wasapi = new WasapiCapture();
+                    _wasapi.OnData += (block, n) => { lock (_lock) { if (_blocks.Count < 40) _blocks.Enqueue(block); } };
+                    if (_wasapi.Start())
+                    {
+                        Mode = _wasapi.Mode;
+                        DeviceName = "الافتراضي";
+                        MicOpen = true;
+                        LastBlockTicks = DateTime.UtcNow.Ticks;
+                        DeviceIndex = -1;
+                        _worker = new Thread(Worker) { IsBackground = true, Priority = ThreadPriority.AboveNormal, Name = "mic" };
+                        _worker.Start();
+                        Log.W("mic: " + Mode);
+                        return true;
+                    }
+                    Mode = "waveIn (WASAPI: " + _wasapi.LastError + ")";
+                    Log.W("mic: WASAPI refused (" + _wasapi.LastError + "), using waveIn");
+                    _wasapi.Dispose(); _wasapi = null;
+                }
+                catch (Exception ex) { Log.E("mic.wasapi", ex); Mode = "waveIn (WASAPI threw)"; }
+            }
+
             // Drivers are fussy: try 16 kHz first, then fall back to the rates every card accepts
             // and resample down to 16 kHz ourselves. Without this a card that refuses 16 kHz
             // leaves the app looking alive while it hears nothing.
@@ -133,6 +162,7 @@ namespace Mark
                 DeviceIndex = device;
                 var devs = Devices();
                 DeviceName = (device >= 0 && device < devs.Count) ? devs[device] : "الافتراضي";
+                if (string.IsNullOrEmpty(Mode)) Mode = "waveIn " + rate + " Hz";
                 Log.W("mic: open at " + rate + " Hz mono PCM16 (feeding 16000), device=" + DeviceName);
                 return true;
             }
@@ -223,6 +253,8 @@ namespace Mark
         public void Stop()
         {
             _run = false;
+            try { _wasapi?.Dispose(); } catch { }
+            _wasapi = null;
             try
             {
                 if (_hwi != IntPtr.Zero)

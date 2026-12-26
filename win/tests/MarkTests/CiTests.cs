@@ -57,6 +57,7 @@ namespace Mark
             Check("keyboard shortcut path does not throw", PressKeysPath);
             Check("resampler and noise filter still reconstruct a tone", FilterIdentity);
             Check("a long spoken reply arrives complete (audio, turnComplete, no interruption)", LongReply);
+            Check("microphone capture opens and reports its processing mode", CaptureMode);
 
             File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "tests.log"), string.Join(Environment.NewLine, Report));
             Console.WriteLine();
@@ -214,6 +215,24 @@ namespace Mark
 
             bool ok = turnDone && !interrupted && seconds > 5.0;
             return (ok, "audio " + seconds.ToString("F1") + " s, turnComplete=" + turnDone + ", interrupted=" + interrupted);
+        }
+
+        static (bool, string) CaptureMode()
+        {
+            var mic = new AudioIn();
+            int blocks = 0;
+            mic.OnAudio += (d, n) => Interlocked.Increment(ref blocks);
+            bool opened = mic.Start(-1);
+            Thread.Sleep(1200);
+            string mode = mic.Mode ?? "";
+            mic.Stop();
+            bool anyDevice = AudioIn.Devices().Count > 0;
+            if (!opened)
+            {
+                if (!anyDevice) return (true, "no capture device on this machine, nothing to open (mode was: " + mode + ")");
+                return (false, "a device exists but capture failed: " + mode);
+            }
+            return (true, mode + ", blocks=" + blocks);
         }
 
         // ---- helpers ----
