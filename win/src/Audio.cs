@@ -334,6 +334,8 @@ namespace Mark
 
         public volatile bool Muted;
         public volatile bool Speaking;
+        /// <summary>The PCM block that was just handed to the sound card (what the mic may hear back).</summary>
+        public event Action<short[], int> OnFed;
         public long BytesPlayed;
         public int Rate => _rate;
 
@@ -453,6 +455,13 @@ namespace Mark
                     if (got < block.Length) Array.Resize(ref block, got);
 
                     Marshal.Copy(block, 0, _buf[idx], block.Length);
+                    var fedHandler = OnFed;
+                    if (fedHandler != null)
+                    {
+                        var fed = new short[block.Length / 2];
+                        Buffer.BlockCopy(block, 0, fed, 0, block.Length - (block.Length & 1));
+                        try { fedHandler(fed, fed.Length); } catch { }
+                    }
                     var h = (WAVEHDR)Marshal.PtrToStructure(_hdr[idx], typeof(WAVEHDR));
                     h.dwBufferLength = (uint)block.Length;
                     Marshal.StructureToPtr(h, _hdr[idx], false);
