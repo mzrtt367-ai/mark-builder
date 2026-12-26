@@ -79,7 +79,11 @@ jobs:
       - name: Automated checks (launcher, SendInput, tool dispatch, protocol)
         shell: pwsh
         run: |
-          dotnet build win/tests/MarkTests/MarkTests.csproj -c Release
+          dotnet build win/tests/MarkTests/MarkTests.csproj -c Release `
+            -p:MarkGeminiKey="$env:GEMINI_KEY" `
+            -p:MarkNvidia1="$env:NVIDIA_KEY_1" `
+            -p:MarkNvidia2="$env:NVIDIA_KEY_2" `
+            -p:MarkGithub="$env:MARK_GH_TOKEN"
           dotnet run --project win/tests/MarkTests/MarkTests.csproj -c Release --no-build
           if ($LASTEXITCODE -ne 0) { throw "automated checks failed with $LASTEXITCODE" }
 
