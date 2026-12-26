@@ -34,6 +34,7 @@ namespace Mark
         public event Action<string> OnOutputText;
         public event Action<List<ToolCallMsg>> OnToolCalls;
         public event Action OnInterrupted;
+        public event Action OnTurnComplete;
         public event Action<bool> OnConnection;              // true = up, false = down
         public event Action<string> OnProblem;               // one short line for the UI
 
@@ -94,6 +95,8 @@ namespace Mark
 
         public Task SendVideo(byte[] jpeg) => SendRaw(Proto.Video(jpeg));
 
+        public Task SendText(string text) => SendRaw(Proto.TextTurn(text));
+
         public Task SendToolResponses(List<(string id, string name, JsonObject resp)> results) =>
             SendRaw(Proto.ToolResponses(results));
 
@@ -147,6 +150,7 @@ namespace Mark
                 _resumeHandle = ev.ResumptionHandle;
             if (!string.IsNullOrEmpty(ev.Error)) { Log.W("live error: " + ev.Error); LastError = ev.Error; }
             if (ev.Interrupted) { OnInterrupted?.Invoke(); }
+            if (ev.TurnComplete) { OnTurnComplete?.Invoke(); }
             foreach (var a in ev.Audio) if (!MuteModelAudio) OnAudio?.Invoke(a);
             if (!string.IsNullOrEmpty(ev.InputText)) OnInputText?.Invoke(ev.InputText);
             if (!string.IsNullOrEmpty(ev.OutputText)) OnOutputText?.Invoke(ev.OutputText);

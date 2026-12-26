@@ -56,6 +56,7 @@ namespace Mark
             Check("SendInput types into notepad and the text reads back", TypeAndReadBack);
             Check("keyboard shortcut path does not throw", PressKeysPath);
             Check("resampler and noise filter still reconstruct a tone", FilterIdentity);
+            Check("a long spoken reply arrives complete (audio, turnComplete, no interruption)", LongReply);
 
             File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "tests.log"), string.Join(Environment.NewLine, Report));
             Console.WriteLine();
@@ -188,6 +189,31 @@ namespace Mark
             for (int i = 2000; i < 12000; i += 3) { double a = sine[i] / 32768.0, b = y[i + best] / 32768.0; corr += a * b; aa += a * a; bb += b * b; }
             corr /= Math.Sqrt(aa * bb);
             return (corr > 0.95, "bypass correlation " + corr.ToString("F3") + " at lag " + best);
+        }
+
+        static (bool, string) LongReply()
+        {
+            var cfg = Config.Load();
+            var live = new GeminiSession(cfg);
+            long bytes = 0;
+            bool ready = false, turnDone = false, interrupted = false;
+            live.OnReady += () => ready = true;
+            live.OnAudio += a => Interlocked.Add(ref bytes, a.Length);
+            live.OnTurnComplete += () => turnDone = true;
+            live.OnInterrupted += () => interrupted = true;
+
+            if (!live.ConnectAsync().GetAwaiter().GetResult()) return (false, "connect failed: " + live.LastError);
+            for (int i = 0; i < 120 && !ready; i++) Thread.Sleep(100);
+            if (!ready) return (false, "session never became ready: " + live.LastError);
+
+            live.SendText("قول تلات جمل كاملة عن القاهرة، من غير ما تقف في النص.").GetAwaiter().GetResult();
+            var sw = Stopwatch.StartNew();
+            while (!turnDone && sw.Elapsed < TimeSpan.FromSeconds(60)) Thread.Sleep(100);
+            double seconds = bytes / 2.0 / 24000.0;
+            live.Dispose();
+
+            bool ok = turnDone && !interrupted && seconds > 5.0;
+            return (ok, "audio " + seconds.ToString("F1") + " s, turnComplete=" + turnDone + ", interrupted=" + interrupted);
         }
 
         // ---- helpers ----
