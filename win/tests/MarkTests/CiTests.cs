@@ -244,7 +244,8 @@ namespace Mark
                 for (int i = 0; i < mic.Length; i++)
                 {
                     int off = i * 3 / 2;                     // 16 kHz -> 24 kHz position inside that block
-                    double v = (off >= 0 && off < SpkBlock) ? played[b - delay][off] : 0;
+                    int src = b - delay;
+                    double v = (src >= 0 && off >= 0 && off < SpkBlock) ? played[src][off] : 0;
                     double tone = toneAmp * Math.Sin(2 * Math.PI * 700.0 * i / 16000.0);
                     double noise = rng.Next(-300, 300);
                     mic[i] = (short)Math.Max(-32000, Math.Min(32000, v * gain + tone + noise));
