@@ -1,0 +1,108 @@
+name: Boot test (QEMU screenshots)
+
+# Boots a MARK OS ISO under QEMU with software emulation (no KVM, no nested
+# virtualization) and captures screenshots from the emulated VGA across the
+# boot, so a build can be looked at before anyone downloads it.
+#
+# Reusable for every build: pass the ISO URL as an input, nothing else changes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      iso_url:
+        description: "Direct https URL of the ISO to boot (filebin or any direct link)"
+        required: true
+        type: string
+      capture_minutes:
+        description: "How many minutes of boot to capture"
+        required: false
+        default: "20"
+        type: string
+      frame_seconds:
+        description: "Seconds between screenshots"
+        required: false
+        default: "15"
+        type: string
+      memory_mb:
+        description: "Guest RAM in MB"
+        required: false
+        default: "3000"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  boot:
+    name: Boot the ISO and capture frames
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check the ISO URL
+        shell: pwsh
+        env:
+          ISO_URL: ${{ inputs.iso_url }}
+        run: |
+          if ($env:ISO_URL -notmatch '^https://') {
+            throw "iso_url must start with https://"
+          }
+          "ISO_URL=$env:ISO_URL" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install QEMU
+        shell: pwsh
+        run: |
+          choco install qemu -y --no-progress
+          $qemu = "C:\Program Files\qemu"
+          if (-not (Test-Path "$qemu\qemu-system-x86_64.exe")) {
+            throw "qemu-system-x86_64.exe not found after install"
+          }
+          $qemu | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & "$qemu\qemu-system-x86_64.exe" --version
+
+      - name: Download the ISO
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $iso = Join-Path $env:RUNNER_TEMP 'mark-os.iso'
+          Invoke-WebRequest -Uri $env:ISO_URL -OutFile $iso -MaximumRedirection 5
+          $item = Get-Item $iso
+          "ISO: $($item.FullName)  $([math]::Round($item.Length/1GB,2)) GB"
+          (Get-FileHash $iso -Algorithm SHA256).Hash.ToLower() | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'iso.sha256')
+          "ISO_PATH=$iso" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Boot and capture
+        shell: pwsh
+        env:
+          CAPTURE_MINUTES: ${{ inputs.capture_minutes }}
+          FRAME_SECONDS: ${{ inputs.frame_seconds }}
+          MEMORY_MB: ${{ inputs.memory_mb }}
+        run: |
+          ./ci/boot-test.ps1 `
+            -IsoPath $env:ISO_PATH `
+            -OutDir "$env:RUNNER_TEMP\frames" `
+            -CaptureMinutes ([int]$env:CAPTURE_MINUTES) `
+            -FrameSeconds ([int]$env:FRAME_SECONDS) `
+            -MemoryMb ([int]$env:MEMORY_MB)
+
+      - name: Check the frames are not black
+        shell: pwsh
+        run: |
+          python -m pip install --quiet pillow
+          python ./ci/check-frames.py "$env:RUNNER_TEMP\frames"
+
+      - name: Upload screenshots and serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-frames
+          path: |
+            ${{ runner.temp }}/frames/*.png
+            ${{ runner.temp }}/frames/serial.log
+            ${{ runner.temp }}/frames/boot-test.log
+            ${{ runner.temp }}/iso.sha256
+          if-no-files-found: warn
+          retention-days: 30
