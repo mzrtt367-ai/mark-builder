@@ -10,7 +10,13 @@ say() { printf '\n=== %s\n' "$*"; }
 say "disk"
 df -h / /mnt 2>/dev/null | sed -n '1,4p'
 
-rm -rf "$WORK"; mkdir -p "$WORK/parts"; cd "$WORK/parts"
+sudo rm -rf "$WORK"
+sudo mkdir -p "$WORK/parts"
+sudo chown -R "$(id -u):$(id -g)" "$WORK"
+AVAIL=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+echo "available on /: ${AVAIL}G (need about 26G)"
+[ "$AVAIL" -ge 26 ] || { echo "NOT ENOUGH DISK"; exit 1; }
+cd "$WORK/parts"
 say "fetch parts of $SRC_TAG"
 curl -sS -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$API/releases/tags/$SRC_TAG" -o rel.json
 jq -r '.assets[] | "\(.name) \(.id)"' rel.json | sort > assets.txt
@@ -20,6 +26,7 @@ while read -r name id; do
 done < assets.txt
 cat $(awk '{print $1}' assets.txt) > ../mark-os.iso
 cd ..; ls -l mark-os.iso; md5sum mark-os.iso
+rm -rf "$WORK/parts"
 
 say "extract the ISO tree"
 xorriso -osirrox on -indev mark-os.iso -extract / tree 2>&1 | tail -2
@@ -48,7 +55,33 @@ say "3. capture script that uploads its shots"
 sudo install -m 0755 "$GITHUB_WORKSPACE/ci/fox-capture-upload.sh" "$R/usr/local/bin/fox-capture.sh"
 head -3 "$R/usr/local/bin/fox-capture.sh"
 
-say "4. grub command line ($MODE)"
+say "4. keep the session awake for the whole take"
+sudo mkdir -p "$R/etc/xdg"
+sudo tee "$R/etc/xdg/powermanagementprofilesrc" >/dev/null <<EOF
+[AC]
+[AC][DimDisplay]
+idleTime=3600000
+[AC][DPMSControl]
+idleTime=3600000
+[Battery]
+[Battery][DimDisplay]
+idleTime=3600000
+[Battery][DPMSControl]
+idleTime=3600000
+[LowBattery]
+[LowBattery][DimDisplay]
+idleTime=3600000
+[LowBattery][DPMSControl]
+idleTime=3600000
+EOF
+sudo tee "$R/etc/xdg/kscreenlockerrc" >/dev/null <<EOF
+[Daemon]
+Autolock=false
+LockOnResume=false
+EOF
+grep -c . "$R/etc/xdg/powermanagementprofilesrc"
+
+say "5. grub command line ($MODE)"
 python3 - "$MODE" <<'PY'
 import re, sys, pathlib
 mode = sys.argv[1]
@@ -64,6 +97,8 @@ for i, line in enumerate(lines):
                 line = line.rstrip() + ' console=ttyS0,115200'
         else:
             line = line.replace(' console=ttyS0,115200', '').replace(' fox.tour=1', '').replace(' fox.capture=1', '')
+        if 'consoleblank=0' not in line:
+            line = line.rstrip() + ' consoleblank=0' 
         lines[i] = line
         print('default entry:', line.strip()[:300])
         break
@@ -102,6 +137,7 @@ ls -l mark-os-new.iso; md5sum mark-os-new.iso
 say "boot records of the new ISO"
 xorriso -indev mark-os-new.iso -report_el_torito plain 2>&1 | head -12
 
+rm -f mark-os.iso
 say "publish as $DST_TAG"
 RID=$(curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' \
   -d "{\"tag_name\":\"$DST_TAG\",\"name\":\"$DST_TAG\",\"prerelease\":true}" "$API/releases" | jq -r '.id')
