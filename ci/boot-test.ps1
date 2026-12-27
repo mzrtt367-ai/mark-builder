@@ -18,7 +18,9 @@ param(
   [int]$MonitorPort = 5555,
   [string]$Kernel = '',
   [string]$Initrd = '',
-  [string]$Append = ''
+  [string]$Append = '',
+  [int]$CapturePort = 0,
+  [string]$ReceiveDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -86,6 +88,33 @@ if (-not $client -or -not $client.Connected) {
 }
 Log "monitor connected"
 
+# A booted guest cannot show a Wayland desktop through an emulated VGA adapter, so
+# the guest can also push its own screenshots here. It only does that when the
+# kernel command line carries fox.capture=1; the receiver is harmless otherwise.
+$recvJob = $null
+if ($CapturePort -gt 0 -and -not [string]::IsNullOrWhiteSpace($ReceiveDir)) {
+  New-Item -ItemType Directory -Force -Path $ReceiveDir | Out-Null
+  $recvJob = Start-Job -ArgumentList $CapturePort, $ReceiveDir -ScriptBlock {
+    param($Port, $Dir)
+    $l = New-Object System.Net.HttpListener
+    $l.Prefixes.Add("http://+:$Port/")
+    $l.Start()
+    while ($l.IsListening) {
+      try { $ctx = $l.GetContext() } catch { break }
+      $name = $ctx.Request.Headers['X-Fox-Name']
+      if ([string]::IsNullOrWhiteSpace($name)) { $name = "upload-$(Get-Date -Format HHmmss).bin" }
+      $name = Split-Path $name -Leaf
+      $path = Join-Path $Dir $name
+      $fs = [IO.File]::Create($path)
+      try { $ctx.Request.InputStream.CopyTo($fs) } finally { $fs.Close() }
+      $ctx.Response.StatusCode = 200
+      $ctx.Response.Close()
+      Add-Content -Path (Join-Path $Dir 'received.log') -Value "$name $((Get-Item $path).Length)"
+    }
+  }
+  Log "guest capture receiver on port $CapturePort, saving to $ReceiveDir"
+}
+
 $stream = $client.GetStream()
 $writer = New-Object System.IO.StreamWriter($stream)
 $writer.AutoFlush = $true
@@ -151,6 +180,14 @@ try { Send-Monitor 'quit' } catch { }
 Start-Sleep -Seconds 2
 if (-not $proc.HasExited) { $proc.Kill() }
 try { $client.Close() } catch { }
+
+if ($recvJob) {
+  Stop-Job $recvJob -ErrorAction SilentlyContinue
+  Receive-Job $recvJob -ErrorAction SilentlyContinue | Out-Null
+  Remove-Job $recvJob -Force -ErrorAction SilentlyContinue
+  $got = @(Get-ChildItem -Path $ReceiveDir -File -ErrorAction SilentlyContinue)
+  Log "guest pushed $($got.Count) files"
+}
 
 $frames = @(Get-ChildItem -Path $OutDir -Filter 'frame_*.ppm')
 Log "frames kept: $kept (dropped $dropped unchanged)"
