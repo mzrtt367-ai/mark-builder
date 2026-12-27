@@ -1,0 +1,68 @@
+name: Build ISO (patched)
+
+# Rebuilds a published FOX OS ISO with the login, tier and capture fixes, then
+# publishes the result as a new release so the boot test can run on it.
+# No local tooling needed: xorriso and squashfs-tools come from apt on the runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "Release tag whose parts are the base ISO"
+        required: true
+        default: "foxos-1.0-build-26"
+        type: string
+      target_tag:
+        description: "Release tag to publish the rebuilt ISO parts under"
+        required: true
+        default: "foxos-1.0-build-27"
+        type: string
+      mode:
+        description: "test keeps the serial console, the tour and the capture hooks; release strips them"
+        required: true
+        default: "test"
+        type: choice
+        options:
+          - test
+          - release
+      autologin_user:
+        description: "User to log in automatically"
+        required: false
+        default: "mizo"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Repack the ISO with the fixes
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SRC_TAG: ${{ inputs.source_tag }}
+      DST_TAG: ${{ inputs.target_tag }}
+      MODE: ${{ inputs.mode }}
+      AUSER: ${{ inputs.autologin_user }}
+      WORK: /mnt/foxbuild
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo mkdir -p /mnt/foxbuild
+          sudo chown "$USER" /mnt/foxbuild
+          df -h / /mnt | sed -n '1,4p'
+
+      - name: Install the ISO tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xorriso squashfs-tools jq
+          xorriso --version | head -1
+          unsquashfs -version | head -1
+
+      - name: Rebuild and publish
+        run: bash ci/patch-iso.sh
