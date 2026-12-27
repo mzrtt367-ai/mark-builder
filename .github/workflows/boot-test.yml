@@ -64,6 +64,11 @@ on:
         required: false
         default: "false"
         type: string
+      guest_capture:
+        description: "Also let the guest push its own screenshots to the runner (adds fox.capture=1)"
+        required: false
+        default: "false"
+        type: string
       kernel_append:
         description: "Kernel command line for a direct boot"
         required: false
@@ -166,6 +171,7 @@ jobs:
         shell: pwsh
         env:
           KERNEL_APPEND: ${{ inputs.kernel_append }}
+          GUEST_CAPTURE: ${{ inputs.guest_capture }}
         run: |
           $dir = Join-Path $env:RUNNER_TEMP 'boot'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -182,7 +188,9 @@ jobs:
           "kernel+initrd: $(Split-Path $patched -Leaf)  $([math]::Round((Get-Item $patched).Length/1MB,1)) MB"
           "KERNEL_PATH=$dir\casper\vmlinuz" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "INITRD_PATH=$patched" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "KERNEL_APPEND=$env:KERNEL_APPEND" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $append = $env:KERNEL_APPEND
+          if ($env:GUEST_CAPTURE -eq 'true') { $append = "$append fox.capture=1" }
+          "KERNEL_APPEND=$append" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Install ffmpeg
         shell: pwsh
@@ -200,7 +208,12 @@ jobs:
           LIVE_PASSWORD: ${{ inputs.password }}
           MEMORY_MB: ${{ inputs.memory_mb }}
           BOOT_DIRECT: ${{ inputs.boot_direct }}
+          GUEST_CAPTURE: ${{ inputs.guest_capture }}
         run: |
+          $recv = @{}
+          if ($env:GUEST_CAPTURE -eq 'true') {
+            $recv = @{ CapturePort = 8899; ReceiveDir = "$env:RUNNER_TEMP\received" }
+          }
           $direct = @{}
           if ($env:BOOT_DIRECT -eq 'true') {
             $direct = @{ Kernel = $env:KERNEL_PATH; Initrd = $env:INITRD_PATH; Append = $env:KERNEL_APPEND }
@@ -215,6 +228,7 @@ jobs:
             -Password $env:LIVE_PASSWORD `
             -MemoryMb ([int]$env:MEMORY_MB) `
             -Kernel $direct.Kernel -Initrd $direct.Initrd -Append $direct.Append `
+            -CapturePort $recv.CapturePort -ReceiveDir $recv.ReceiveDir `
             -KeepUnchanged:([int]$env:FRAME_DELAY_MS -gt 0)
 
       - name: Encode the capture into a video
@@ -271,6 +285,7 @@ jobs:
             ${{ runner.temp }}/frames/still_*.png
             ${{ runner.temp }}/frames/serial.log
             ${{ runner.temp }}/frames/boot-test.log
+            ${{ runner.temp }}/received/*
             ${{ runner.temp }}/iso.sha256
           if-no-files-found: warn
           retention-days: 30
