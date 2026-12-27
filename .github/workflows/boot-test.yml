@@ -39,6 +39,21 @@ on:
         required: false
         default: "15"
         type: string
+      frame_delay_ms:
+        description: "Milliseconds between frames (overrides frame_seconds; 500 = 2 fps video)"
+        required: false
+        default: "0"
+        type: string
+      login_at_seconds:
+        description: "Type the password this many seconds into the capture (0 = never)"
+        required: false
+        default: "0"
+        type: string
+      password:
+        description: "Password to type at the login screen (live image only)"
+        required: false
+        default: ""
+        type: string
       memory_mb:
         description: "Guest RAM in MB"
         required: false
@@ -136,11 +151,20 @@ jobs:
           (Get-FileHash $iso -Algorithm SHA256).Hash.ToLower() | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'iso.sha256')
           "ISO_PATH=$iso" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Install ffmpeg
+        shell: pwsh
+        run: |
+          choco install ffmpeg -y --no-progress
+          ffmpeg -version | Select-Object -First 1
+
       - name: Boot and capture
         shell: pwsh
         env:
           CAPTURE_MINUTES: ${{ inputs.capture_minutes }}
           FRAME_SECONDS: ${{ inputs.frame_seconds }}
+          FRAME_DELAY_MS: ${{ inputs.frame_delay_ms }}
+          LOGIN_AT: ${{ inputs.login_at_seconds }}
+          LIVE_PASSWORD: ${{ inputs.password }}
           MEMORY_MB: ${{ inputs.memory_mb }}
         run: |
           ./ci/boot-test.ps1 `
@@ -148,21 +172,64 @@ jobs:
             -OutDir "$env:RUNNER_TEMP\frames" `
             -CaptureMinutes ([int]$env:CAPTURE_MINUTES) `
             -FrameSeconds ([int]$env:FRAME_SECONDS) `
-            -MemoryMb ([int]$env:MEMORY_MB)
+            -FrameDelayMs ([int]$env:FRAME_DELAY_MS) `
+            -LoginAtSeconds ([int]$env:LOGIN_AT) `
+            -Password $env:LIVE_PASSWORD `
+            -MemoryMb ([int]$env:MEMORY_MB) `
+            -KeepUnchanged:([int]$env:FRAME_DELAY_MS -gt 0)
+
+      - name: Encode the capture into a video
+        if: always()
+        shell: pwsh
+        env:
+          FRAME_DELAY_MS: ${{ inputs.frame_delay_ms }}
+          FRAME_SECONDS: ${{ inputs.frame_seconds }}
+        run: |
+          $frames = Join-Path $env:RUNNER_TEMP 'frames'
+          $mp4 = Join-Path $env:RUNNER_TEMP 'fox-boot.mp4'
+          $ppm = @(Get-ChildItem $frames -Filter 'frame_*.ppm' | Sort-Object Name)
+          if ($ppm.Count -eq 0) { throw "no frames to encode" }
+          $fps = if ([int]$env:FRAME_DELAY_MS -gt 0) { 1000.0 / [int]$env:FRAME_DELAY_MS } else { 1.0 / [int]$env:FRAME_SECONDS }
+          "encoding $($ppm.Count) frames at $fps fps"
+          ffmpeg -y -hide_banner -loglevel warning -framerate $fps -start_number 0 -i "$frames\frame_%04d.ppm" `
+            -c:v libx264 -preset medium -crf 23 -pix_fmt yuv420p -movflags +faststart $mp4
+          if (-not (Test-Path $mp4)) { throw "ffmpeg produced no video" }
+          $item = Get-Item $mp4
+          "video: $($item.FullName)  $([math]::Round($item.Length/1MB,1)) MB"
+
+      - name: Pull stills out of the video
+        if: always()
+        shell: pwsh
+        run: |
+          $mp4 = Join-Path $env:RUNNER_TEMP 'fox-boot.mp4'
+          $frames = Join-Path $env:RUNNER_TEMP 'frames'
+          if (-not (Test-Path $mp4)) { return }
+          $dur = [double](ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 $mp4)
+          "video duration: $dur s"
+          $marks = @(0, 2, 5, 10, 20, 40, 60, 90, 120, 180, 240, 300, 360, 420, 480, 540, 600, 660, 720)
+          foreach ($m in $marks) {
+            if ($m -lt $dur) {
+              $out = Join-Path $frames ("still_{0:d3}.png" -f [int]$m)
+              ffmpeg -y -hide_banner -loglevel error -ss $m -i $mp4 -frames:v 1 $out
+            }
+          }
+          Get-ChildItem $frames -Filter 'still_*.png' | Select-Object -ExpandProperty Name
 
       - name: Check the frames are not black
+        if: always()
         shell: pwsh
         run: |
           python -m pip install --quiet pillow
           python ./ci/check-frames.py "$env:RUNNER_TEMP\frames"
 
-      - name: Upload screenshots and serial log
+      - name: Upload the video, stills and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: boot-frames
           path: |
-            ${{ runner.temp }}/frames/*.png
+            ${{ runner.temp }}/fox-boot.mp4
+            ${{ runner.temp }}/frames/still_*.png
             ${{ runner.temp }}/frames/serial.log
             ${{ runner.temp }}/frames/boot-test.log
             ${{ runner.temp }}/iso.sha256

@@ -10,6 +10,10 @@ param(
   [Parameter(Mandatory = $true)][string]$OutDir,
   [int]$CaptureMinutes = 20,
   [int]$FrameSeconds = 15,
+  [int]$FrameDelayMs = 0,
+  [int]$LoginAtSeconds = 0,
+  [string]$Password = '',
+  [switch]$KeepUnchanged
   [int]$MemoryMb = 3000,
   [int]$MonitorPort = 5555
 )
@@ -77,14 +81,22 @@ function Send-Monitor([string]$cmd) {
   Start-Sleep -Milliseconds 250
 }
 
-$total = [int](($CaptureMinutes * 60) / $FrameSeconds)
-Log "capturing $total frames, one every $FrameSeconds s"
+$delayMs = if ($FrameDelayMs -gt 0) { $FrameDelayMs } else { $FrameSeconds * 1000 }
+$total = [int](($CaptureMinutes * 60 * 1000) / $delayMs)
+Log "capturing up to $total frames, one every $delayMs ms"
 
+function Send-Key([string]$k) {
+  Send-Monitor "sendkey $k"
+  Start-Sleep -Milliseconds 60
+}
+
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
 $prevHash = ''
 $kept = 0
 $dropped = 0
+$loggedIn = $false
 for ($n = 0; $n -lt $total; $n++) {
-  $file = Join-Path $OutDir ("frame_{0:d3}.ppm" -f $n)
+  $file = Join-Path $OutDir ("frame_{0:d4}.ppm" -f $n)
   $arg = $file
   if ($arg -match ' ') { $arg = '"' + $arg + '"' }
   Send-Monitor "screendump $arg"
@@ -92,20 +104,31 @@ for ($n = 0; $n -lt $total; $n++) {
     Log "qemu exited early with code $($proc.ExitCode) after frame $n"
     break
   }
-  # give qemu a moment to write the frame before hashing it
-  Start-Sleep -Seconds 1
-  if (Test-Path $file) {
+  Start-Sleep -Milliseconds 250
+  if ((Test-Path $file) -and -not $KeepUnchanged) {
     $h = (Get-FileHash $file -Algorithm SHA256).Hash
-    if ($h -eq $prevHash) {
-      Remove-Item $file -Force
-      $dropped++
-    } else {
-      $prevHash = $h
-      $kept++
+    if ($h -eq $prevHash) { Remove-Item $file -Force; $dropped++ } else { $prevHash = $h; $kept++ }
+  } elseif (Test-Path $file) { $kept++ }
+
+  if (-not $loggedIn -and $LoginAtSeconds -gt 0 -and $sw.Elapsed.TotalSeconds -ge $LoginAtSeconds) {
+    Log "typing the password at $([math]::Round($sw.Elapsed.TotalSeconds)) s"
+    foreach ($ch in $Password.ToCharArray()) {
+      $key = switch ($ch) {
+        '0' { '0' }; '1' { '1' }; '2' { '2' }; '3' { '3' }; '4' { '4' }
+        '5' { '5' }; '6' { '6' }; '7' { '7' }; '8' { '8' }; '9' { '9' }
+        default { $null }
+      }
+      if ($key) { Send-Key $key }
     }
+    Send-Key 'ret'
+    $loggedIn = $true
+    Log "password sent"
   }
-  $rest = $FrameSeconds - 1
-  if ($rest -gt 0) { Start-Sleep -Seconds $rest }
+
+  $elapsed = $sw.Elapsed.TotalMilliseconds
+  $target = ($n + 1) * $delayMs
+  $wait = [int]($target - $elapsed - 250)
+  if ($wait -gt 0) { Start-Sleep -Milliseconds $wait }
 }
 
 Log "stopping qemu"
@@ -116,6 +139,7 @@ try { $client.Close() } catch { }
 
 $frames = @(Get-ChildItem -Path $OutDir -Filter 'frame_*.ppm')
 Log "frames kept: $kept (dropped $dropped unchanged)"
+Log "wall clock: $([math]::Round($sw.Elapsed.TotalSeconds)) s"
 if ($frames.Count -eq 0) {
   Log "ERROR: no frames captured"
   exit 1
