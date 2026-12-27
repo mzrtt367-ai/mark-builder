@@ -40,7 +40,7 @@ $qemuArgs = @(
   '-accel', 'tcg',
   '-m', "$MemoryMb",
   '-smp', '2',
-  '-vga', 'std',
+  '-device', 'virtio-vga',
   '-cdrom', $IsoPath,
   '-boot', 'd',
   '-display', 'none',
