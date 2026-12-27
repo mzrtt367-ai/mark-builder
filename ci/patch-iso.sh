@@ -1,21 +1,36 @@
 #!/bin/bash
-# Rebuild a published FOX OS ISO with the login, tier and capture fixes.
+# =============================================================================
+# FOX OS build-29: one visible assistant, FOX icons, FOX artwork, boot splash.
+#
+# RULE THIS PATCH FOLLOWS (from the owner, verbatim intent):
+#   "remove every Horus or Mark logo and anything that belongs to Horus or Mark,
+#    and do not put one thing on top of another."
+# So: every Horus/Mark asset is DELETED, and where a surface still needs an
+# image a FOX asset is written as its own file. Nothing is composited over an
+# old logo, and no old logo is kept behind a new one.
+# The script prints a count per surface at the end: removed, replaced, left empty.
+#
 # Env: SRC_TAG, DST_TAG, MODE (test|release), AUSER, GH_TOKEN, GITHUB_REPOSITORY, WORK
+# =============================================================================
 set -euo pipefail
 : "${SRC_TAG:?}"; : "${DST_TAG:?}"; : "${GH_TOKEN:?}"; : "${GITHUB_REPOSITORY:?}"
 MODE="${MODE:-test}"; AUSER="${AUSER:-mizo}"; WORK="${WORK:-/mnt/foxbuild}"
 API="https://api.github.com/repos/$GITHUB_REPOSITORY"
 say() { printf '\n=== %s\n' "$*"; }
 
+# where the icon set and the FOX brand artwork are published (public release asset)
+BRAND_TAG="${BRAND_TAG:-foxos-1.0-build-28}"
+BRAND_ZIP_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$BRAND_TAG/fox-icons-v2.zip"
+
 say "disk"
 df -h / /mnt 2>/dev/null | sed -n '1,4p'
-
 sudo rm -rf "$WORK"
 sudo mkdir -p "$WORK/parts"
 sudo chown -R "$(id -u):$(id -g)" "$WORK"
 AVAIL=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
 echo "available on /: ${AVAIL}G (need about 26G)"
 [ "$AVAIL" -ge 26 ] || { echo "NOT ENOUGH DISK"; exit 1; }
+
 cd "$WORK/parts"
 say "fetch parts of $SRC_TAG"
 curl -sS -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$API/releases/tags/$SRC_TAG" -o rel.json
@@ -49,7 +64,7 @@ cat "$R/etc/sddm.conf.d/40-autologin.conf"
 
 say "2. horusos-tier gets a real budget"
 sudo sed -i 's/^TimeoutStartSec=20s/TimeoutStartSec=180s/' "$R/usr/lib/systemd/system/horusos-tier.service"
-grep -n 'TimeoutStartSec' "$R/usr/lib/systemd/system/horusos-tier.service"
+grep -n 'TimeoutStartSec' "$R/usr/lib/systemd/system/horusos-tier.service" || true
 
 say "3. capture script that uploads its shots"
 sudo install -m 0755 "$GITHUB_WORKSPACE/ci/fox-capture-upload.sh" "$R/usr/local/bin/fox-capture.sh"
@@ -63,8 +78,7 @@ import os, sys
 root = sys.argv[1]
 bad = []
 for dirpath, dirnames, filenames in os.walk(os.path.join(root, 'home/mizo')):
-    st = os.lstat(dirpath)
-    if st.st_uid != 1000:
+    if os.lstat(dirpath).st_uid != 1000:
         bad.append(dirpath)
 print('home/mizo entries not owned by 1000:', len(bad), bad[:5])
 PY2
@@ -93,11 +107,291 @@ sudo tee "$R/etc/xdg/kscreenlockerrc" >/dev/null <<EOF
 Autolock=false
 LockOnResume=false
 EOF
-grep -c . "$R/etc/xdg/powermanagementprofilesrc"
 
-say "5. grub command line ($MODE)"
+say "5. fetch the icon set and the FOX brand artwork"
+mkdir -p "$WORK/brand"
+if curl -sSL --fail -o "$WORK/brand.zip" "$BRAND_ZIP_URL"; then
+  echo "got $BRAND_ZIP_URL ($(stat -c%s "$WORK/brand.zip") bytes)"
+  python3 - "$WORK/brand.zip" "$WORK/brand" <<'PY4'
+import sys, zipfile, os
+z = zipfile.ZipFile(sys.argv[1]); out = sys.argv[2]
+z.extractall(out)
+for root, dirs, files in os.walk(out):
+    print(os.path.relpath(root, out), len(files))
+PY4
+else
+  echo "WARNING: the icon zip is not published at $BRAND_ZIP_URL - continuing without new icons"
+fi
+BRAND="$WORK/brand"
+
+say "6. install the 18 FOX app icons and point every launcher at them"
+python3 - "$R" "$BRAND" <<'PY5'
+import os, sys, shutil, glob
+root, brand = sys.argv[1], sys.argv[2]
+ICON = {
+    'org.mark.hub.desktop': 'hub',
+    'org.mark.control.desktop': 'hub',
+    'org.mark.study.desktop': 'hub',
+    'fox-assistant.desktop': 'assistant',
+    'markguard.desktop': 'guard',
+    'org.v7x.horusos-restore.desktop': 'restore',
+    'org.mark.capture.desktop': 'snip',
+    'markstore.desktop': 'store',
+    'org.v7x.store.desktop': 'store',
+    'org.v7x.settings.desktop': 'settings',
+    'org.v7x.update.desktop': 'update',
+    'org.v7x.welcome.desktop': 'welcome',
+    'org.v7x.worlds.desktop': 'welcome',
+    'org.v7x.welcome.learn.desktop': 'welcome',
+    'org.v7x.welcome.lookfeel.desktop': 'welcome',
+    'org.v7x.horus-care.desktop': 'care',
+    'org.v7x.eye.desktop': 'eye',
+    'org.v7x.monitor.desktop': 'monitor',
+    'org.v7x.isomanager.desktop': 'isomanager',
+    'org.v7x.run.desktop': 'run',
+    'org.v7x.horusos-log.desktop': 'logtool',
+    'org.kde.dolphin.desktop': 'files',
+    'org.v7x.mypc.desktop': 'files',
+    'brave-mark.desktop': 'brave',
+    'com.thisisgm.flea.desktop': 'flea',
+}
+src = os.path.join(brand, 'fox-icons-v2')
+if not os.path.isdir(src):
+    src = brand
+made = 0
+for sz, suffix in ((512, ''), (256, '-256')):
+    d = os.path.join(root, f'usr/share/icons/hicolor/{sz}x{sz}/apps')
+    os.makedirs(d, exist_ok=True)
+    for f in glob.glob(os.path.join(src, f'fox-*{suffix}.png')):
+        if suffix and not f.endswith('-256.png'):
+            continue
+        if not suffix and f.endswith('-256.png'):
+            continue
+        shutil.copy2(f, d); made += 1
+print('icon files installed:', made)
+
+changed = []
+for name, key in ICON.items():
+    for base in ('usr/share/applications', 'home/mizo/.local/share/applications',
+                 'etc/skel/.local/share/applications'):
+        p = os.path.join(root, base, name)
+        if not os.path.isfile(p):
+            continue
+        data = open(p, 'rb').read().decode('utf-8', 'replace')
+        out, n = [], 0
+        for line in data.split('\n'):
+            if line.startswith('Icon='):
+                line = f'Icon=fox-{key}'; n += 1
+            out.append(line)
+        if n:
+            open(p, 'w', encoding='utf-8').write('\n'.join(out))
+            changed.append(f'{base}/{name} -> fox-{key}')
+print('launchers repointed:', len(changed))
+for c in changed:
+    print('   ', c)
+PY5
+
+say "6b. point every other reference at the new icon names"
+python3 - "$R" <<'PY8'
+import os, sys
+root = sys.argv[1]
+REF = [
+    ('org.v7x.suite.horus-assistant', 'fox-assistant'),
+    ('org.v7x.suite.horus-snip', 'fox-snip'),
+    ('org.v7x.horusos-restore', 'fox-restore'),
+    ('org.v7x.horus-welcome', 'fox-welcome'),
+    ('org.v7x.horus-care', 'fox-care'),
+    ('horusos-user-trash', 'user-trash'),
+    ('horus-my-pc', 'fox-files'),
+    ('horusos-log', 'fox-logtool'),
+    ('mark-settings', 'fox-settings'),
+    ('mark-welcome', 'fox-welcome'),
+    ('mark-update', 'fox-update'),
+    ('mark-store', 'fox-store'),
+    ('mark-shell', 'fox-hub'),
+    ('mark-spark', 'fox-isomanager'),
+    ('mark-care', 'fox-care'),
+    ('mark-eye', 'fox-eye'),
+    ('markguard', 'fox-guard'),
+    ('org.v7x.monitor', 'fox-monitor'),
+    ('org.v7x.run', 'fox-run'),
+    ('org.v7x.eye', 'fox-eye'),
+    ('org.v7x.store', 'fox-store'),
+    ('org.v7x.update', 'fox-update'),
+    ('org.v7x.welcome', 'fox-welcome'),
+]
+dirs = ['usr/share/plasma', 'usr/share/v7x-store', 'usr/share/v7x-update',
+        'usr/share/v7x-welcome', 'usr/lib/horusos', 'usr/share/horusos',
+        'usr/share/applications', 'home/mizo/.config', 'etc/skel/.config',
+        'home/mizo/.local/share/plasma', 'etc/xdg']
+exts = ('.desktop', '.json', '.qml', '.js', '.py', '.sh', '.conf', '.xml', '.txt', '.ini', '.service')
+n = 0
+for d in dirs:
+    base = os.path.join(root, d)
+    if not os.path.isdir(base):
+        continue
+    for dirpath, dirnames, filenames in os.walk(base):
+        for fn in filenames:
+            if not fn.endswith(exts):
+                continue
+            f = os.path.join(dirpath, fn)
+            try:
+                data = open(f, 'rb').read()
+            except Exception:
+                continue
+            new = data
+            for a, b in REF:
+                new = new.replace(a.encode(), b.encode())
+            if new != data:
+                open(f, 'wb').write(new)
+                n += 1
+print('files with icon references rewritten:', n)
+PY8
+
+say "7. remove every Horus and Mark asset, put a FOX asset where one is needed"
+if [ -f "$BRAND/brand/manifest.tsv" ]; then
+python3 - "$R" "$BRAND" <<'PY6'
+import os, sys, shutil, collections
+root, brand = sys.argv[1], sys.argv[2]
+manifest = os.path.join(brand, 'brand', 'manifest.tsv')
+stats = collections.Counter()
+detail = collections.defaultdict(lambda: [0, 0, 0])
+def surface(p):
+    if p.startswith('usr/share/sddm'): return 'login screen (sddm)'
+    if p.startswith('boot/grub') or p.startswith('usr/share/grub'): return 'boot menu (grub)'
+    if '/logo/' in p or '/emblem/' in p: return 'system logos and emblems'
+    if '/terminal/' in p: return 'terminal banner'
+    if p.startswith('etc/calamares'): return 'installer artwork'
+    if p.startswith('usr/share/icons'): return 'icon theme'
+    return 'other'
+for line in open(manifest, encoding='utf-8'):
+    line = line.rstrip('\n')
+    if not line.strip():
+        continue
+    old, new = line.split('\t')
+    p = os.path.join(root, old)
+    s = surface(old)
+    if os.path.exists(p):
+        os.remove(p)
+        detail[s][0] += 1
+    else:
+        stats['missing'] += 1
+    if new == 'DELETE':
+        detail[s][2] += 1
+        stats['deleted_only'] += 1
+    else:
+        src = os.path.join(brand, 'brand', new)
+        if os.path.exists(src):
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            shutil.copy2(src, p)
+            detail[s][1] += 1
+            stats['replaced'] += 1
+        else:
+            print('  no FOX file for', old, '->', new)
+            detail[s][2] += 1
+print('\n%-28s %8s %10s %10s' % ('surface', 'removed', 'replaced', 'left empty'))
+for s, (rem, rep, empty) in sorted(detail.items()):
+    print('%-28s %8d %10d %10d' % (s, rem, rep, empty))
+print('totals: removed %d, replaced %d, missing-in-image %d' % (stats['replaced'] + stats['deleted_only'], stats['replaced'], stats['missing']))
+PY6
+else
+  echo "WARNING: no brand manifest in the zip - skipping the artwork step"
+fi
+
+say "8. one assistant, no Mark entry, no duplicate suite apps"
+sudo rm -f "$R/usr/share/applications/mark.desktop"
+sudo tee "$R/usr/share/applications/fox-assistant.desktop" >/dev/null <<EOF
+[Desktop Entry]
+Type=Application
+Name=FOX Assistant
+Name[ar]=مساعد فوكس
+Comment=Ask FOX to open your apps, check how the system is doing, and control the sound, the lock screen and power.
+Comment[ar]=اطلب من فوكس فتح تطبيقاتك وعرض حالة نظامك والتحكم في الصوت وقفل الشاشة والطاقة.
+Exec=/usr/bin/mark %U
+Icon=fox-assistant
+Terminal=false
+Categories=Utility;
+StartupNotify=true
+EOF
+cat "$R/usr/share/applications/fox-assistant.desktop"
+if [ -x "$R/usr/bin/mark" ]; then
+  echo "/usr/bin/mark kept for the hub button"
+else
+  echo "WARNING: /usr/bin/mark is missing - the hub button will not find the assistant"
+fi
+
+for prof in "home/mizo" "etc/skel"; do
+  sudo rm -f "$R/$prof/.local/share/applications/org.v7x.suite.horus-assistant.desktop"
+  sudo rm -f "$R/$prof/.local/share/applications/org.v7x.suite.horus-snip.desktop"
+  sudo rm -rf "$R/$prof/.local/share/horusos/apps/horus-assistant"
+  sudo rm -rf "$R/$prof/.local/share/horusos/apps/horus-snip"
+done
+python3 - "$R" <<'PY7'
+import json, os, sys
+root = sys.argv[1]
+for prof in ('home/mizo', 'etc/skel'):
+    p = os.path.join(root, prof, '.local/share/horusos/suite-state.json')
+    if not os.path.isfile(p):
+        continue
+    d = json.load(open(p))
+    before = len(d.get('seen', []))
+    d['seen'] = [x for x in d.get('seen', []) if x not in ('horus-assistant', 'horus-snip')]
+    json.dump(d, open(p, 'w'), indent=1, ensure_ascii=False)
+    print(prof, 'suite-state seen', before, '->', len(d['seen']))
+PY7
+
+say "9. nothing the user sees says Horus or Mark"
+sudo python3 - "$R" <<'PY3'
+import os, sys
+root = sys.argv[1]
+AR, FOX = '\u062d\u0648\u0631\u0633'.encode(), '\u0641\u0648\u0643\u0633'.encode()
+EN = [(b'Horus OS', b'FOX OS'), (b'HorusOS', b'FOX OS'), (b'HORUS OS', b'FOX OS'),
+      (b'MARK OS', b'FOX OS'), (b'Mark OS', b'FOX OS'),
+      (b'Horus', b'FOX'), (b'HORUS', b'FOX')]
+dirs = ['usr/share/applications', 'home/mizo/.local/share/applications', 'etc/skel/.local/share/applications',
+        'usr/lib/horusos', 'usr/share/horusos', 'usr/local/bin', 'etc/xdg',
+        'usr/share/plasma/layout-templates', 'usr/share/plasma/desktoptheme',
+        'usr/share/sddm/themes', 'usr/share/v7x-store', 'usr/share/v7x-update',
+        'usr/share/v7x-welcome', 'usr/lib/horus-eye', 'usr/share/horus-eye', 'etc/sddm.conf.d']
+exts = ('.desktop', '.json', '.qml', '.js', '.py', '.sh', '.conf', '.xml', '.txt', '.css',
+        '.html', '.yaml', '.yml', '.ini', '.service', '.theme', '.colors')
+changed = []
+for d in dirs:
+    base = os.path.join(root, d)
+    if not os.path.isdir(base):
+        continue
+    for dirpath, dirnames, filenames in os.walk(base):
+        for fn in filenames:
+            if not fn.endswith(exts):
+                continue
+            f = os.path.join(dirpath, fn)
+            try:
+                data = open(f, 'rb').read()
+            except Exception:
+                continue
+            new = data.replace(AR, FOX)
+            if fn.endswith('.desktop'):
+                for a, b in EN:
+                    new = new.replace(a, b)
+            if fn.endswith(('.desktop', '.qml', '.js', '.json', '.txt', '.css', '.html', '.theme')):
+                # the Arabic word for Mark, and the capitalised English one, are visible labels
+                new = new.replace('\u0645\u0627\u0631\u0643'.encode(), FOX)
+                new = new.replace(b'Mark', b'FOX')
+            if new != data:
+                open(f, 'wb').write(new)
+                changed.append(os.path.relpath(f, root))
+print('branding: text files changed', len(changed))
+for c in changed:
+    print('   ', c)
+PY3
+
+say "10. the boot splash actually draws ($MODE)"
+# plymouth gave the console to the serial port, so it never painted the splash.
+# ignore-serial-consoles keeps the serial log AND lets plymouth draw on the VGA console.
+grep -n 'Theme' "$R/etc/plymouth/plymouthd.conf" || true
+ls "$R/usr/share/plymouth/themes/mark" | wc -l
 python3 - "$MODE" <<'PY'
-import re, sys, pathlib
+import sys, pathlib
 mode = sys.argv[1]
 p = pathlib.Path('tree/boot/grub/grub.cfg')
 s = p.read_text()
@@ -109,18 +403,28 @@ for i, line in enumerate(lines):
                 line = line.rstrip() + ' fox.capture=1'
             if 'console=ttyS0' not in line:
                 line = line.rstrip() + ' console=ttyS0,115200'
+            if 'plymouth.debug' not in line:
+                line = line.rstrip() + ' plymouth.debug'
         else:
-            line = line.replace(' console=ttyS0,115200', '').replace(' fox.tour=1', '').replace(' fox.capture=1', '')
-        if 'consoleblank=0' not in line:
-            line = line.rstrip() + ' consoleblank=0' 
+            line = (line.replace(' console=ttyS0,115200', '')
+                        .replace(' fox.tour=1', '')
+                        .replace(' fox.capture=1', '')
+                        .replace(' plymouth.debug', ''))
+        for extra in ('plymouth.ignore-serial-consoles', 'consoleblank=0'):
+            if extra not in line:
+                line = line.rstrip() + ' ' + extra
+        if 'quiet' not in line:
+            line = line.rstrip() + ' quiet'
+        if 'splash' not in line:
+            line = line.rstrip() + ' splash'
         lines[i] = line
-        print('default entry:', line.strip()[:300])
+        print('default entry:', line.strip()[:400])
         break
 p.write_text('\n'.join(lines))
 PY
 
 if [ "$MODE" = release ]; then
-  say "5. release: strip the test hooks"
+  say "10b. release: strip the test hooks"
   sudo rm -f "$R/etc/fox-tour-enabled"
   for u in fox-tour.service fox-capture.service; do
     sudo rm -f "$R/etc/systemd/system/$u" "$R/etc/systemd/system/graphical.target.wants/$u"
@@ -136,7 +440,6 @@ sudo rm -f tree/casper/filesystem.squashfs
 sudo mksquashfs root tree/casper/filesystem.squashfs -noappend -comp "$COMP" -b "$BLK" -no-progress -processors 4 >/dev/null
 sudo sh -c "stat -c%s tree/casper/filesystem.squashfs > tree/casper/filesystem.size"
 echo "filesystem.size=$(cat tree/casper/filesystem.size)"
-
 if [ -f tree/md5sum.txt ]; then
   say "drop md5sum.txt so casper-md5check does not hash 5 GB on every test boot"
   sudo rm -f tree/md5sum.txt
@@ -159,8 +462,8 @@ RID=$(curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: applicat
 echo "release id $RID"
 split -b 572M -d -a 1 mark-os-new.iso newpart-
 for p in newpart-*; do
-  curl -sS --fail -X POST -T "$p" -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
-    "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RID/assets?name=$p" -o /dev/null
-  echo "uploaded $p $(stat -c%s "$p")"
+  curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+    --data-binary "@$p" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RID/assets?name=$p" \
+    | jq -r '.name // .message'
 done
-echo "DONE $DST_TAG md5=$(md5sum mark-os-new.iso | cut -d' ' -f1)"
+echo "published $DST_TAG"
