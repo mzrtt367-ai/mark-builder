@@ -78,7 +78,7 @@ on:
       vga:
         description: "QEMU display adapter: std, virtio or qxl"
         required: false
-        default: "std"
+        default: "virtio"
         type: string
 
 permissions:
@@ -267,7 +267,7 @@ jobs:
           if (-not (Test-Path $mp4)) { return }
           $dur = [double](ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 $mp4)
           "video duration: $dur s"
-          $marks = @(0, 2, 5, 10, 20, 40, 60, 90, 120, 180, 240, 300, 360, 420, 480, 540, 600, 660, 720)
+          $marks = @(0, 2, 5, 10, 20, 40, 60, 90, 120, 180, 240, 300, 360, 420, 480, 540, 600, 660, 720, 780, 840, 900, 960, 1020, 1080, 1140, 1200)
           foreach ($m in $marks) {
             if ($m -lt $dur) {
               $out = Join-Path $frames ("still_{0:d3}.png" -f [int]$m)
