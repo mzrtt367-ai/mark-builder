@@ -305,9 +305,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REL_TAG: ${{ inputs.release_tag }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:REL_TAG)) {
-            Write-Host "no release_tag input, nothing to publish"
-            return
+          $tag = $env:REL_TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = "takes"
+            Write-Host "no release_tag input, publishing to the shared takes release"
           }
           $gh = Get-Command gh -ErrorAction SilentlyContinue
           if (-not $gh) { throw "gh CLI not found on the runner" }
@@ -330,7 +331,12 @@ jobs:
             Write-Host "no take files to publish"
             return
           }
-          "publishing $($files.Count) files to release $($env:REL_TAG)"
-          gh release upload $env:REL_TAG @files --clobber --repo $env:GITHUB_REPOSITORY
+          "publishing $($files.Count) files to release $tag"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo $env:GITHUB_REPOSITORY --prerelease --title "Boot takes" --notes "Boot test takes published automatically."
+            if ($LASTEXITCODE -ne 0) { throw "could not create release $tag" }
+          }
+          gh release upload $tag @files --clobber --repo $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
-          "published to https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:REL_TAG"
+          "published to https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag"
