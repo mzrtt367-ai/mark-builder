@@ -152,8 +152,6 @@ ICON = {
     'org.v7x.horusos-log.desktop': 'logtool',
     'org.kde.dolphin.desktop': 'files',
     'org.v7x.mypc.desktop': 'files',
-    'brave-mark.desktop': 'brave',
-    'com.thisisgm.flea.desktop': 'flea',
 }
 src = os.path.join(brand, 'fox-icons-v2')
 if not os.path.isdir(src):
@@ -297,6 +295,18 @@ PY6
 else
   echo "WARNING: no brand manifest in the zip - skipping the artwork step"
 fi
+
+say "7b. third-party apps keep their own identity"
+# Brave and Flea ship their own icon and their own launcher. The in-house wrapper
+# entry for Brave is removed so exactly one Brave entry remains: the package's own,
+# with its own icon and the name Brave.
+sudo rm -f "$R/usr/share/applications/brave-mark.desktop"
+for f in usr/share/applications/com.brave.Browser.desktop usr/share/applications/brave-browser.desktop usr/share/applications/com.thisisgm.flea.desktop; do
+  if [ -f "$R/$f" ]; then
+    echo "--- kept as shipped: $f"
+    grep -E '^(Name|Icon|Exec)=' "$R/$f" | head -6
+  fi
+done
 
 say "8. one assistant, no Mark entry, no duplicate suite apps"
 sudo rm -f "$R/usr/share/applications/mark.desktop"
