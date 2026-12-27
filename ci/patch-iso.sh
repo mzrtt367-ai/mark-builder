@@ -18,6 +18,34 @@ MODE="${MODE:-test}"; AUSER="${AUSER:-mizo}"; WORK="${WORK:-/mnt/foxbuild}"
 API="https://api.github.com/repos/$GITHUB_REPOSITORY"
 say() { printf '\n=== %s\n' "$*"; }
 
+# Everything below is teed to a file. If the run fails, the tail of that file is
+# published on a throwaway release so the reason is readable without a credential:
+# GitHub does not serve Actions logs to an unauthenticated reader.
+LOG=/tmp/fox-build.log
+: > "$LOG"
+exec > >(tee -a "$LOG") 2>&1
+RUN_ID="${GITHUB_RUN_ID:-0}"
+publish_failure_tail() {
+  code=$?
+  if [ "$code" -eq 0 ]; then return 0; fi
+  echo "=== BUILD FAILED with exit code $code"
+  sleep 1
+  tail -n 600 "$LOG" > /tmp/fail-tail.txt 2>/dev/null || true
+  TAIL_TAG="debug-$DST_TAG-$RUN_ID"
+  RID=$(curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+    -H 'Content-Type: application/json' \
+    -d "{\"tag_name\":\"$TAIL_TAG\",\"name\":\"$TAIL_TAG\",\"prerelease\":true,\"body\":\"tail of the failed build log\"}" \
+    "$API/releases" | jq -r '.id // empty' 2>/dev/null)
+  if [ -n "${RID:-}" ] && [ "$RID" != "null" ]; then
+    curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: text/plain' \
+      --data-binary @/tmp/fail-tail.txt \
+      "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RID/assets?name=fail-tail.txt" >/dev/null 2>&1 || true
+    echo "failure tail published on release $TAIL_TAG as fail-tail.txt"
+  fi
+  return $code
+}
+trap publish_failure_tail EXIT
+
 # where the icon set and the FOX brand artwork are published (public release asset)
 BRAND_TAG="${BRAND_TAG:-foxos-1.0-build-28}"
 BRAND_ZIP_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$BRAND_TAG/fox-icons-v2.zip"
@@ -50,8 +78,24 @@ META_SUM=$(jq -r '[.assets[] | select(.name|test("^newpart-[0-9]+$")) | .size] |
 echo "sum of the parts in the release metadata: $META_SUM bytes"
 while read -r name; do
   id=$(jq -r --arg n "$name" '.assets[] | select(.name==$n) | .id' rel.json)
-  [ -n "$id" ] && [ "$id" != "null" ] || { echo "FATAL: no asset id for $name"; exit 1; }
-  curl -sSL --fail -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' "$API/releases/assets/$id" -o "$name"
+  exp=$(jq -r --arg n "$name" '.assets[] | select(.name==$n) | .size' rel.json)
+  echo "downloading $name (asset $id, release says $exp bytes)"
+  # The repo is public, so fetch from the release URL with no auth header at all.
+  # An Authorization header on the API asset endpoint follows a redirect to object
+  # storage, and object storage rejects a request that carries two auth mechanisms.
+  if ! curl -sSL --fail --retry 3 --retry-delay 2 -o "$name" \
+      "https://github.com/$GITHUB_REPOSITORY/releases/download/$SRC_TAG/$name"; then
+    echo "  the public release URL did not work for $name, falling back to the API asset endpoint"
+    [ -n "$id" ] && [ "$id" != "null" ] || { echo "FATAL: no asset id for $name"; exit 1; }
+    curl -sSL --fail --retry 3 --retry-delay 2 -H "Authorization: Bearer $GH_TOKEN" \
+      -H 'Accept: application/octet-stream' "$API/releases/assets/$id" -o "$name"
+  fi
+  got=$(stat -c%s "$name")
+  echo "  got $name: $got bytes"
+  if [ -n "$exp" ] && [ "$exp" != "null" ] && [ "$got" != "$exp" ]; then
+    echo "FATAL: $name landed as $got bytes but the release says $exp"
+    exit 1
+  fi
 done < parts.txt
 cat $(cat parts.txt) > ../mark-os.iso
 cd ..
@@ -72,18 +116,24 @@ if [ "$GOT" -lt 1000000000 ]; then
   echo "FATAL: $GOT bytes is far too small to be the ISO"
   exit 1
 fi
+if [ "$(dd if=mark-os.iso bs=1 skip=32769 count=5 2>/dev/null)" != "CD001" ]; then
+  echo "FATAL: the assembled file is not an ISO9660 image (no CD001 signature at 32769)"
+  exit 1
+fi
+echo "ISO9660 signature present"
 md5sum mark-os.iso
 rm -rf "$WORK/parts"
 
 say "extract the ISO tree"
 xorriso -osirrox on -indev mark-os.iso -extract / tree 2>&1 | tail -2
 sudo chmod -R u+w tree
-unsquashfs -s tree/casper/filesystem.squashfs | tee squashfs-info.txt | sed -n '1,12p'
 if [ ! -f tree/casper/filesystem.squashfs ]; then
   echo "FATAL: tree/casper/filesystem.squashfs is missing after extracting the ISO"
-  ls -l tree/casper | head
+  ls -l tree/casper | head -20
   exit 1
 fi
+unsquashfs -s tree/casper/filesystem.squashfs | tee squashfs-info.txt | sed -n '1,12p' || true
+test -s squashfs-info.txt || { echo "FATAL: unsquashfs could not read tree/casper/filesystem.squashfs"; exit 1; }
 
 say "extract the squashfs"
 sudo unsquashfs -q -n -d root tree/casper/filesystem.squashfs
@@ -162,7 +212,7 @@ fi
 BRAND="$WORK/brand"
 
 say "6. install the 18 FOX app icons and point every launcher at them"
-python3 - "$R" "$BRAND" <<'PY5'
+sudo python3 - "$R" "$BRAND" <<'PY5'
 import os, sys, shutil, glob
 root, brand = sys.argv[1], sys.argv[2]
 ICON = {
@@ -227,7 +277,7 @@ for c in changed:
 PY5
 
 say "6b. point every other reference at the new icon names"
-python3 - "$R" <<'PY8'
+sudo python3 - "$R" <<'PY8'
 import os, sys
 root = sys.argv[1]
 REF = [
@@ -285,7 +335,7 @@ PY8
 
 say "7. remove every Horus and Mark asset, put a FOX asset where one is needed"
 if [ -f "$BRAND/brand/manifest.tsv" ]; then
-python3 - "$R" "$BRAND" <<'PY6'
+sudo python3 - "$R" "$BRAND" <<'PY6'
 import os, sys, shutil, collections
 root, brand = sys.argv[1], sys.argv[2]
 manifest = os.path.join(brand, 'brand', 'manifest.tsv')
@@ -373,7 +423,7 @@ for prof in "home/mizo" "etc/skel"; do
   sudo rm -rf "$R/$prof/.local/share/horusos/apps/horus-assistant"
   sudo rm -rf "$R/$prof/.local/share/horusos/apps/horus-snip"
 done
-python3 - "$R" <<'PY7'
+sudo python3 - "$R" <<'PY7'
 import json, os, sys
 root = sys.argv[1]
 for prof in ('home/mizo', 'etc/skel'):
