@@ -12,12 +12,12 @@ on:
       release_tag:
         description: "Release tag whose assets are the ISO parts (private releases work)"
         required: false
-        default: ""
+        default: "foxos-1.0-build-29"
         type: string
       parts:
         description: "Comma-separated asset names to fetch and concatenate, in order"
         required: false
-        default: ""
+        default: "newpart-0,newpart-1,newpart-2,newpart-3,newpart-4,newpart-5,newpart-6,newpart-7"
         type: string
       iso_url:
         description: "Or a single direct https URL of the whole ISO"
@@ -27,12 +27,12 @@ on:
       expected_md5:
         description: "md5 the assembled ISO must have (checked before booting)"
         required: false
-        default: ""
+        default: "bc5ae803c33288e6dd739d7980572bc4"
         type: string
       capture_minutes:
         description: "How many minutes of boot to capture"
         required: false
-        default: "20"
+        default: "25"
         type: string
       frame_seconds:
         description: "Seconds between screenshots"
@@ -42,7 +42,7 @@ on:
       frame_delay_ms:
         description: "Milliseconds between frames (overrides frame_seconds; 500 = 2 fps video)"
         required: false
-        default: "0"
+        default: "500"
         type: string
       login_at_seconds:
         description: "Type the password this many seconds into the capture (0 = never)"
@@ -57,7 +57,7 @@ on:
       memory_mb:
         description: "Guest RAM in MB"
         required: false
-        default: "3000"
+        default: "4000"
         type: string
       boot_direct:
         description: "Boot the ISO's kernel and initrd directly (lets an initrd be patched without rebuilding the ISO)"
@@ -67,7 +67,7 @@ on:
       guest_capture:
         description: "Also let the guest push its own screenshots to the runner (adds fox.capture=1)"
         required: false
-        default: "false"
+        default: "true"
         type: string
       kernel_append:
         description: "Kernel command line for a direct boot"
