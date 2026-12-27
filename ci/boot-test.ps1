@@ -15,6 +15,7 @@ param(
   [string]$Password = '',
   [switch]$KeepUnchanged,
   [int]$MemoryMb = 3000,
+  [string]$Vga = 'std',
   [int]$MonitorPort = 5555,
   [string]$Kernel = '',
   [string]$Initrd = '',
@@ -45,7 +46,7 @@ $qemuArgs = @(
   '-accel', 'tcg',
   '-m', "$MemoryMb",
   '-smp', '2',
-  '-vga', 'std'
+  '-vga', $Vga
 )
 # Direct kernel boot lets a candidate kernel or initrd be tried without rebuilding
 # the ISO: the ISO stays attached so casper can find the squashfs on it.
