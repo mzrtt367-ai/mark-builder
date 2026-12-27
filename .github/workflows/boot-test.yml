@@ -59,6 +59,16 @@ on:
         required: false
         default: "3000"
         type: string
+      boot_direct:
+        description: "Boot the ISO's kernel and initrd directly (lets an initrd be patched without rebuilding the ISO)"
+        required: false
+        default: "false"
+        type: string
+      kernel_append:
+        description: "Kernel command line for a direct boot"
+        required: false
+        default: "boot=casper locale=ar_EG.UTF-8 horus.lang=ar horus.mode=try --- quiet splash loglevel=0 systemd.show_status=false vt.global_cursor_default=0"
+        type: string
 
 permissions:
   contents: read
@@ -151,6 +161,29 @@ jobs:
           (Get-FileHash $iso -Algorithm SHA256).Hash.ToLower() | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'iso.sha256')
           "ISO_PATH=$iso" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Prepare a direct kernel boot
+        if: inputs.boot_direct == 'true'
+        shell: pwsh
+        env:
+          KERNEL_APPEND: ${{ inputs.kernel_append }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'boot'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          7z x $env:ISO_PATH "-o$dir" 'casper/vmlinuz' 'casper/initrd' -y | Out-Null
+          $initrd = Join-Path $dir 'casper\initrd'
+          if (-not (Test-Path $initrd)) { throw "casper/initrd not extracted from the ISO" }
+          $patched = "$initrd.patched"
+          $base = [IO.File]::ReadAllBytes($initrd)
+          $patch = [IO.File]::ReadAllBytes((Join-Path $env:GITHUB_WORKSPACE 'ci/plymouth-fix.cpio'))
+          $fs = [IO.File]::Create($patched)
+          $fs.Write($base, 0, $base.Length)
+          $fs.Write($patch, 0, $patch.Length)
+          $fs.Close()
+          "kernel+initrd: $(Split-Path $patched -Leaf)  $([math]::Round((Get-Item $patched).Length/1MB,1)) MB"
+          "KERNEL_PATH=$dir\casper\vmlinuz" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "INITRD_PATH=$patched" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "KERNEL_APPEND=$env:KERNEL_APPEND" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Install ffmpeg
         shell: pwsh
         run: |
@@ -166,7 +199,12 @@ jobs:
           LOGIN_AT: ${{ inputs.login_at_seconds }}
           LIVE_PASSWORD: ${{ inputs.password }}
           MEMORY_MB: ${{ inputs.memory_mb }}
+          BOOT_DIRECT: ${{ inputs.boot_direct }}
         run: |
+          $direct = @{}
+          if ($env:BOOT_DIRECT -eq 'true') {
+            $direct = @{ Kernel = $env:KERNEL_PATH; Initrd = $env:INITRD_PATH; Append = $env:KERNEL_APPEND }
+          }
           ./ci/boot-test.ps1 `
             -IsoPath $env:ISO_PATH `
             -OutDir "$env:RUNNER_TEMP\frames" `
@@ -176,6 +214,7 @@ jobs:
             -LoginAtSeconds ([int]$env:LOGIN_AT) `
             -Password $env:LIVE_PASSWORD `
             -MemoryMb ([int]$env:MEMORY_MB) `
+            -Kernel $direct.Kernel -Initrd $direct.Initrd -Append $direct.Append `
             -KeepUnchanged:([int]$env:FRAME_DELAY_MS -gt 0)
 
       - name: Encode the capture into a video

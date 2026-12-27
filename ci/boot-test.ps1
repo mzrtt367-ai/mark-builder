@@ -15,7 +15,10 @@ param(
   [string]$Password = '',
   [switch]$KeepUnchanged,
   [int]$MemoryMb = 3000,
-  [int]$MonitorPort = 5555
+  [int]$MonitorPort = 5555,
+  [string]$Kernel = '',
+  [string]$Initrd = '',
+  [string]$Append = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,7 +43,16 @@ $qemuArgs = @(
   '-accel', 'tcg',
   '-m', "$MemoryMb",
   '-smp', '2',
-  '-vga', 'std',
+  '-vga', 'std'
+)
+# Direct kernel boot lets a candidate kernel or initrd be tried without rebuilding
+# the ISO: the ISO stays attached so casper can find the squashfs on it.
+if (-not [string]::IsNullOrWhiteSpace($Kernel)) {
+  $qemuArgs += @('-kernel', $Kernel)
+  if (-not [string]::IsNullOrWhiteSpace($Initrd)) { $qemuArgs += @('-initrd', $Initrd) }
+  if (-not [string]::IsNullOrWhiteSpace($Append)) { $qemuArgs += @('-append', $Append) }
+}
+$qemuArgs += @(
   '-cdrom', $IsoPath,
   '-boot', 'd',
   '-display', 'none',
@@ -48,9 +60,12 @@ $qemuArgs = @(
   '-monitor', "tcp:127.0.0.1:$MonitorPort,server,nowait",
   '-serial', "file:$serial"
 )
-Log "args: $($qemuArgs -join ' ')"
+# Start-Process joins the argument list with spaces and quotes nothing, so an
+# -append string with spaces in it has to be quoted here or qemu sees it as flags.
+$argLine = ($qemuArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
+Log "args: $argLine"
 
-$proc = Start-Process -FilePath $qemu -ArgumentList $qemuArgs -PassThru -NoNewWindow
+$proc = Start-Process -FilePath $qemu -ArgumentList $argLine -PassThru -NoNewWindow
 Log "qemu pid $($proc.Id)"
 
 # wait for the monitor socket

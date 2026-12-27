@@ -1,0 +1,28 @@
+# FOX OS boot animation: 144 pre-rendered frames at 24 fps, then the last frame holds.
+# The frames are 1280x720 and are scaled once to the screen; nothing is drawn at runtime.
+#
+# Plymouth.GetTime() counts from boot, not from the moment this script was loaded, so the
+# animation has to be timed against its own start. Without the baseline below the first
+# refresh already resolves to the last frame and the splash never moves.
+ImageDir = "/usr/share/plymouth/themes/mark";
+screen_w = Window.GetWidth();
+screen_h = Window.GetHeight();
+scale = Math.Min(screen_w / 1280, screen_h / 720);
+w = 1280 * scale;
+h = 720 * scale;
+x = (screen_w - w) / 2;
+y = (screen_h - h) / 2;
+FRAMES = 144;
+FPS = 24;
+started_at = Plymouth.GetTime();
+sprite = Sprite();
+sprite.SetX(x);
+sprite.SetY(y);
+fun refresh_callback () {
+  idx = Math.Int((Plymouth.GetTime() - started_at) * FPS) + 1;
+  if (idx > FRAMES) { idx = FRAMES; }
+  if (idx < 1) { idx = 1; }
+  img = Image(ImageDir + "/f" + String(idx).pad(3, "0") + ".png");
+  if (img) { sprite.SetImage(img.Scale(w, h)); }
+}
+Plymouth.SetRefreshFunction(refresh_callback);
