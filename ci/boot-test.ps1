@@ -13,7 +13,7 @@ param(
   [int]$FrameDelayMs = 0,
   [int]$LoginAtSeconds = 0,
   [string]$Password = '',
-  [switch]$KeepUnchanged
+  [switch]$KeepUnchanged,
   [int]$MemoryMb = 3000,
   [int]$MonitorPort = 5555
 )
