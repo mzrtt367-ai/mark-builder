@@ -75,6 +75,12 @@ on:
         default: "boot=casper locale=ar_EG.UTF-8 horus.lang=ar horus.mode=try --- quiet splash loglevel=0 systemd.show_status=false vt.global_cursor_default=0"
         type: string
 
+      vga:
+        description: "QEMU display adapter: std, virtio or qxl"
+        required: false
+        default: "std"
+        type: string
+
 permissions:
   contents: read
 
@@ -209,6 +215,7 @@ jobs:
           MEMORY_MB: ${{ inputs.memory_mb }}
           BOOT_DIRECT: ${{ inputs.boot_direct }}
           GUEST_CAPTURE: ${{ inputs.guest_capture }}
+          VGA: ${{ inputs.vga }}
         run: |
           $recv = @{}
           if ($env:GUEST_CAPTURE -eq 'true') {
@@ -228,6 +235,7 @@ jobs:
             -Password $env:LIVE_PASSWORD `
             -MemoryMb ([int]$env:MEMORY_MB) `
             -Kernel $direct.Kernel -Initrd $direct.Initrd -Append $direct.Append `
+            -Vga $env:VGA `
             -CapturePort $recv.CapturePort -ReceiveDir $recv.ReceiveDir `
             -KeepUnchanged:([int]$env:FRAME_DELAY_MS -gt 0)
 
