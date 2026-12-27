@@ -55,6 +55,20 @@ say "3. capture script that uploads its shots"
 sudo install -m 0755 "$GITHUB_WORKSPACE/ci/fox-capture-upload.sh" "$R/usr/local/bin/fox-capture.sh"
 head -3 "$R/usr/local/bin/fox-capture.sh"
 
+say "3b. the live user owns his own home"
+sudo chown -R 1000:1000 "$R/home/mizo"
+sudo chmod 0755 "$R/home/mizo"
+python3 - "$R" <<'PY2'
+import os, sys
+root = sys.argv[1]
+bad = []
+for dirpath, dirnames, filenames in os.walk(os.path.join(root, 'home/mizo')):
+    st = os.lstat(dirpath)
+    if st.st_uid != 1000:
+        bad.append(dirpath)
+print('home/mizo entries not owned by 1000:', len(bad), bad[:5])
+PY2
+
 say "4. keep the session awake for the whole take"
 sudo mkdir -p "$R/etc/xdg"
 sudo tee "$R/etc/xdg/powermanagementprofilesrc" >/dev/null <<EOF
@@ -132,6 +146,7 @@ say "rebuild the ISO"
 xorriso -indev mark-os.iso -outdev mark-os-new.iso \
   -map tree/casper/filesystem.squashfs /casper/filesystem.squashfs \
   -map tree/casper/filesystem.size /casper/filesystem.size \
+  -map tree/boot/grub/grub.cfg /boot/grub/grub.cfg \
   -boot_image any replay -commit 2>&1 | tail -18
 ls -l mark-os-new.iso; md5sum mark-os-new.iso
 say "boot records of the new ISO"
