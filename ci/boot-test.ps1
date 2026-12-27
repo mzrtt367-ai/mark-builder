@@ -54,11 +54,13 @@ if (-not [string]::IsNullOrWhiteSpace($Kernel)) {
   if (-not [string]::IsNullOrWhiteSpace($Initrd)) { $qemuArgs += @('-initrd', $Initrd) }
   if (-not [string]::IsNullOrWhiteSpace($Append)) { $qemuArgs += @('-append', $Append) }
 }
+# The guest only needs a network when it is asked to push its own screenshots out.
+$nic = if ($CapturePort -gt 0) { 'user,model=e1000' } else { 'none' }
 $qemuArgs += @(
   '-cdrom', $IsoPath,
   '-boot', 'd',
   '-display', 'none',
-  '-nic', 'none',
+  '-nic', $nic,
   '-monitor', "tcp:127.0.0.1:$MonitorPort,server,nowait",
   '-serial', "file:$serial"
 )
