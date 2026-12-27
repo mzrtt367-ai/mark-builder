@@ -32,21 +32,58 @@ echo "available on /: ${AVAIL}G (need about 26G)"
 [ "$AVAIL" -ge 26 ] || { echo "NOT ENOUGH DISK"; exit 1; }
 
 cd "$WORK/parts"
-say "fetch parts of $SRC_TAG"
+say "fetch the ISO parts of $SRC_TAG"
+# Only newpart-* are ISO bytes. The same release also carries the boot-test take
+# (fox-boot.mp4, shot-*.png, still_*.png, logs) and the icon zip, and every take
+# republishes itself there, so the list must be filtered, never concatenated whole.
 curl -sS -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$API/releases/tags/$SRC_TAG" -o rel.json
-jq -r '.assets[] | "\(.name) \(.id)"' rel.json | sort > assets.txt
-cat assets.txt
-while read -r name id; do
+jq -r '.assets[].name' rel.json | grep -E '^newpart-[0-9]+$' | sort -V > parts.txt || true
+NPARTS=$(wc -l < parts.txt)
+echo "parts found on $SRC_TAG: $NPARTS"
+cat parts.txt
+if [ "$NPARTS" -lt 1 ]; then
+  echo "FATAL: $SRC_TAG carries no newpart-* assets"
+  jq -r '.assets[].name' rel.json | sed -n '1,20p'
+  exit 1
+fi
+META_SUM=$(jq -r '[.assets[] | select(.name|test("^newpart-[0-9]+$")) | .size] | add // 0' rel.json)
+echo "sum of the parts in the release metadata: $META_SUM bytes"
+while read -r name; do
+  id=$(jq -r --arg n "$name" '.assets[] | select(.name==$n) | .id' rel.json)
+  [ -n "$id" ] && [ "$id" != "null" ] || { echo "FATAL: no asset id for $name"; exit 1; }
   curl -sSL --fail -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' "$API/releases/assets/$id" -o "$name"
-done < assets.txt
-cat $(awk '{print $1}' assets.txt) > ../mark-os.iso
-cd ..; ls -l mark-os.iso; md5sum mark-os.iso
+done < parts.txt
+cat $(cat parts.txt) > ../mark-os.iso
+cd ..
+GOT=$(stat -c%s mark-os.iso)
+DL_SUM=$(du -cb $(sed "s|^|$WORK/parts/|" "$WORK/parts/parts.txt") | tail -1 | cut -f1)
+echo "assembled mark-os.iso: $GOT bytes"
+echo "sum of the files actually downloaded: $DL_SUM bytes"
+if [ "$GOT" != "$DL_SUM" ]; then
+  echo "FATAL: the assembled ISO is not the sum of its parts ($GOT vs $DL_SUM)"
+  ls -l "$WORK"/parts/newpart-*
+  exit 1
+fi
+if [ "$META_SUM" != "0" ] && [ "$GOT" != "$META_SUM" ]; then
+  echo "FATAL: the assembled ISO does not match the size the release reports ($GOT vs $META_SUM)"
+  exit 1
+fi
+if [ "$GOT" -lt 1000000000 ]; then
+  echo "FATAL: $GOT bytes is far too small to be the ISO"
+  exit 1
+fi
+md5sum mark-os.iso
 rm -rf "$WORK/parts"
 
 say "extract the ISO tree"
 xorriso -osirrox on -indev mark-os.iso -extract / tree 2>&1 | tail -2
 sudo chmod -R u+w tree
 unsquashfs -s tree/casper/filesystem.squashfs | tee squashfs-info.txt | sed -n '1,12p'
+if [ ! -f tree/casper/filesystem.squashfs ]; then
+  echo "FATAL: tree/casper/filesystem.squashfs is missing after extracting the ISO"
+  ls -l tree/casper | head
+  exit 1
+fi
 
 say "extract the squashfs"
 sudo unsquashfs -q -n -d root tree/casper/filesystem.squashfs
