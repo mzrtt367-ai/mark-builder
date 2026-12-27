@@ -82,7 +82,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   boot:
@@ -297,3 +297,40 @@ jobs:
             ${{ runner.temp }}/iso.sha256
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Publish the take on the release
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ inputs.release_tag }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:REL_TAG)) {
+            Write-Host "no release_tag input, nothing to publish"
+            return
+          }
+          $gh = Get-Command gh -ErrorAction SilentlyContinue
+          if (-not $gh) { throw "gh CLI not found on the runner" }
+          $frames = Join-Path $env:RUNNER_TEMP 'frames'
+          $files = @()
+          $mp4 = Join-Path $env:RUNNER_TEMP 'fox-boot.mp4'
+          if (Test-Path $mp4) { $files += $mp4 }
+          if (Test-Path $frames) {
+            $files += @(Get-ChildItem $frames -Filter 'still_*.png' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+            foreach ($extra in 'serial.log','boot-test.log') {
+              $p = Join-Path $frames $extra
+              if (Test-Path $p) { $files += $p }
+            }
+            $recv = Join-Path $env:RUNNER_TEMP 'received'
+            if (Test-Path $recv) {
+              $files += @(Get-ChildItem $recv -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+            }
+          }
+          if ($files.Count -eq 0) {
+            Write-Host "no take files to publish"
+            return
+          }
+          "publishing $($files.Count) files to release $($env:REL_TAG)"
+          gh release upload $env:REL_TAG @files --clobber --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
+          "published to https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:REL_TAG"
