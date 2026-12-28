@@ -616,6 +616,58 @@ for d in bin_dirs:
 print('byte-code files removed so the patched sources are recompiled:', purged)
 PY3
 
+say "9b. the same rule over the surfaces step 9 did not walk: /opt, the units, calamares, firefox, grub"
+# The update card the assistant opens lives in /opt/mark/resources/app/www, the boot log
+# prints the units' Description= lines, and the installer and the Firefox start page carry
+# the vendor name too. Same rule as step 9: the Arabic name becomes FOX everywhere (the two
+# words are the same number of bytes, so this is safe inside a compiled file), and the
+# English name is rewritten in text only. Bare "Mark" is left alone in /opt, where it is an
+# identifier in the JavaScript, not a label.
+sudo python3 - "$R" <<'PY3'
+import os, sys
+root = sys.argv[1]
+AR = '\u062d\u0648\u0631\u0633'.encode()
+ARK = '\u0645\u0627\u0631\u0643'.encode()
+FOX = '\u0641\u0648\u0643\u0633'.encode()
+EN = [(b'Horus OS', b'FOX OS'), (b'HorusOS', b'FOX OS'), (b'HORUS OS', b'FOX OS'),
+      (b'MARK OS', b'FOX OS'), (b'Mark OS', b'FOX OS'), (b'MARK Store', b'FOX Store'),
+      (b'MARK Snip', b'FOX Snip'), (b'MARK Assistant', b'FOX Assistant'),
+      (b'Horus Store', b'FOX Store'), (b'Horus Snip', b'FOX Snip'),
+      (b'Horus Assistant', b'FOX Assistant'), (b'Horus', b'FOX'), (b'HORUS', b'FOX')]
+dirs = ['opt', 'usr/lib/systemd/system', 'usr/lib/systemd/user', 'usr/lib/calamares-settings-horusos',
+        'etc/calamares', 'etc/firefox/policies', 'etc/default', 'etc/grub.d', 'etc/horusos',
+        'usr/share/plymouth/themes/mark', 'usr/share/v7x-store', 'usr/share/v7x-update']
+exts = ('.desktop', '.json', '.qml', '.js', '.py', '.sh', '.conf', '.xml', '.txt', '.css', '.html',
+        '.service', '.timer', '.target', '.theme', '.plymouth', '.script', '.md', '.cfg', '.desc')
+changed = []
+for d in dirs:
+    base = os.path.join(root, d)
+    if not os.path.isdir(base):
+        continue
+    for dirpath, dirnames, filenames in os.walk(base):
+        for fn in filenames:
+            if '.' in fn and not fn.endswith(exts):
+                continue
+            f = os.path.join(dirpath, fn)
+            try:
+                if os.path.getsize(f) > 8_000_000:
+                    continue
+                data = open(f, 'rb').read()
+            except Exception:
+                continue
+            new = data.replace(AR, FOX).replace(ARK, FOX)
+            for a, b in EN:
+                new = new.replace(a, b)
+            if not d.startswith('opt'):
+                new = new.replace(b'Mark', b'FOX')
+            if new != data:
+                open(f, 'wb').write(new)
+                changed.append(os.path.relpath(f, root))
+print('9b: files changed', len(changed))
+for c in changed:
+    print('   ', c)
+PY3
+
 say "10. the kernel command line ($MODE)"
 # Two things decide whether plymouth shows anything at all:
 #   * which console /dev/console is. The kernel takes the LAST console= as /dev/console.
@@ -717,6 +769,7 @@ fun refresh_callback () {
   if (placed == 0) { centre(); }
 }
 Plymouth.SetRefreshFunction(refresh_callback);
+centre();
 SPLASH
 sudo find "$THEME" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
 echo "frames kept in the image: $(ls "$THEME"/f*.png | wc -l)"
@@ -773,7 +826,8 @@ Wants=plymouth-quit.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c "journalctl -b -o cat | grep -i -E 'plymouth|theme|image' | tail -120 > /dev/ttyS0"
+ExecStartPre=-/usr/bin/sleep 30
+ExecStart=/bin/sh -c "journalctl -b -o cat | grep -i -E 'plymouth|theme|image|renderer' | tail -160 > /dev/ttyS0"
 TimeoutStartSec=30s
 
 [Install]
@@ -782,6 +836,39 @@ UNIT
 sudo mkdir -p "$R/etc/systemd/system/graphical.target.wants"
 sudo ln -sf /etc/systemd/system/fox-plymouth-log.service "$R/etc/systemd/system/graphical.target.wants/fox-plymouth-log.service"
 ls -l "$R/etc/systemd/system/graphical.target.wants/fox-plymouth-log.service"
+
+say "10d. the splash stays up until the login screen starts"
+# plymouth-quit.service is pulled in by multi-user.target, which this machine reaches about a
+# hundred seconds before sddm: the splash quits there and the console log takes over the screen
+# for the rest of the wait, which is what the take shows. Move the quit, and the wait that pairs
+# with it, to graphical.target, which is only reached when the display manager starts. sddm
+# already orders After=plymouth-quit.service, so the splash is torn down exactly as the greeter
+# draws, and no ordering cycle is created.
+sudo rm -f "$R/usr/lib/systemd/system/multi-user.target.wants/plymouth-quit.service" \
+           "$R/usr/lib/systemd/system/multi-user.target.wants/plymouth-quit-wait.service"
+sudo mkdir -p "$R/etc/systemd/system/graphical.target.wants"
+sudo ln -sf /usr/lib/systemd/system/plymouth-quit.service "$R/etc/systemd/system/graphical.target.wants/plymouth-quit.service"
+ls -l "$R/usr/lib/systemd/system/multi-user.target.wants/" | grep -c plymouth || true
+ls -l "$R/etc/systemd/system/graphical.target.wants/" | grep plymouth || true
+
+# the tour unit carried After=graphical.target and Wants=graphical.target while being pulled in
+# by graphical.target: systemd breaks that cycle by dropping a job, and the tour never ran
+sudo tee "$R/etc/systemd/system/fox-tour.service" >/dev/null <<'UNIT'
+[Unit]
+Description=FOX OS capture tour (test builds only)
+ConditionPathExists=/etc/fox-tour-enabled
+After=display-manager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/fox-tour.sh
+Restart=no
+TimeoutStartSec=0
+
+[Install]
+WantedBy=graphical.target
+UNIT
+ls -l "$R/etc/systemd/system/fox-tour.service"
 
 if [ "$MODE" = release ]; then
   say "10b. release: strip the test hooks"
