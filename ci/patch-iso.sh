@@ -801,7 +801,7 @@ UNIT
 # drift, written straight to /dev/fb0 by a hook in the initramfs before the root is
 # switched. 1280x720 BGRA, the resolution the kernel line pins.
 sudo mkdir -p "$R/usr/share/fox"
-python3 - "$THEME/f144.png" "$R/usr/share/fox/boot-fb.raw" <<'PYF'
+python3 - "$THEME/f144.png" "$WORK/boot-fb.raw" <<'PYF'
 import struct, sys, zlib
 
 def read_png(path):
@@ -904,9 +904,11 @@ for y in range(th):
 open(dst, 'wb').write(bytes(buf))
 print('framebuffer blob: %s bytes, %dx%d BGRA, artwork %dx%d at %d,%d' % (len(buf), W, H, tw, th, ox, oy))
 PYF
+ls -l "$WORK/boot-fb.raw"
+md5sum "$WORK/boot-fb.raw"
+[ "$(stat -c%s "$WORK/boot-fb.raw")" = "3686400" ] || { echo "FATAL: the framebuffer blob is not 1280x720x4"; exit 1; }
+sudo install -m 0644 "$WORK/boot-fb.raw" "$R/usr/share/fox/boot-fb.raw"
 ls -l "$R/usr/share/fox/boot-fb.raw"
-md5sum "$R/usr/share/fox/boot-fb.raw"
-[ "$(stat -c%s "$R/usr/share/fox/boot-fb.raw")" = "3686400" ] || { echo "FATAL: the framebuffer blob is not 1280x720x4"; exit 1; }
 
 sudo find "$THEME" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
 
@@ -958,7 +960,7 @@ sudo find "$IR/usr/share/plymouth/themes/mark" -maxdepth 1 -name 'f*.png' ! -nam
 echo "frames kept in the initramfs: $(ls "$IR"/usr/share/plymouth/themes/mark/f*.png 2>/dev/null | wc -l)"
 # the framebuffer fallback: the blob and a hook that writes it before switch_root
 sudo mkdir -p "$IR/usr/share/fox"
-sudo cp "$WORK/$R/usr/share/fox/boot-fb.raw" "$IR/usr/share/fox/boot-fb.raw"
+sudo install -m 0644 "$WORK/boot-fb.raw" "$IR/usr/share/fox/boot-fb.raw"
 ls -l "$IR/usr/share/fox/boot-fb.raw"
 for d in scripts/init-top scripts/init-premount; do
   sudo mkdir -p "$IR/$d"
