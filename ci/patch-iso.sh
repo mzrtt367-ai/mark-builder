@@ -944,7 +944,11 @@ UNIT
 ls -l "$IR/etc/systemd/system/plymouth-start.service.d/"
 cat "$IR/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf"
 
-sudo cp "$R/usr/share/plymouth/themes/mark/"anim-*.png "$IR/usr/share/plymouth/themes/mark/"
+# $R is RELATIVE ("root"): inside this step the shell sits in $WORK/initrd, so a rootfs path
+# must be anchored on $WORK or cp looks for initrd/root/... and finds nothing.
+THEME_R="$WORK/$R/usr/share/plymouth/themes/mark"
+test -f "$THEME_R/anim-000.png" || { echo "FATAL: the animation frames are not in $THEME_R"; exit 1; }
+sudo cp "$THEME_R/"anim-*.png "$IR/usr/share/plymouth/themes/mark/"
 echo "animation frames in the initramfs: $(ls "$IR"/usr/share/plymouth/themes/mark/anim-*.png 2>/dev/null | wc -l)"
 sudo find "$IR/usr/share/plymouth/themes/mark" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
 echo "frames kept in the initramfs: $(ls "$IR"/usr/share/plymouth/themes/mark/f*.png 2>/dev/null | wc -l)"
