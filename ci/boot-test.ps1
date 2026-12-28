@@ -25,6 +25,7 @@ param(
   [string]$Password = '',
   [switch]$KeepUnchanged,
   [int]$MemoryMb = 3000,
+  [int]$Cpus = 3,
   [string]$Vga = 'std',
   [int]$MonitorPort = 5555,
   [string]$Kernel = '',
@@ -62,7 +63,7 @@ Log "iso:  $IsoPath ($([math]::Round((Get-Item $IsoPath).Length / 1GB, 2)) GB)"
 $qemuArgs = @(
   '-accel', 'tcg',
   '-m', "$MemoryMb",
-  '-smp', '2',
+  '-smp', "$Cpus",
   '-vga', $Vga
 )
 # Direct kernel boot lets a candidate kernel or initrd be tried without rebuilding
