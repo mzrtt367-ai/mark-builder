@@ -646,7 +646,7 @@ for d in dirs:
         continue
     for dirpath, dirnames, filenames in os.walk(base):
         for fn in filenames:
-            if '.' in fn and not fn.endswith(exts):
+            if '.' in fn and not fn.endswith(exts + ('.asar',)):
                 continue
             f = os.path.join(dirpath, fn)
             try:
@@ -656,8 +656,9 @@ for d in dirs:
             except Exception:
                 continue
             new = data.replace(AR, FOX).replace(ARK, FOX)
-            for a, b in EN:
-                new = new.replace(a, b)
+            if not fn.endswith('.asar'):
+                for a, b in EN:
+                    new = new.replace(a, b)
             if not d.startswith('opt'):
                 new = new.replace(b'Mark', b'FOX')
             if new != data:
@@ -1200,7 +1201,7 @@ DefaultDependencies=no
 After=systemd-user-sessions.service fox-splash-timeout.service
 [Service]
 Type=simple
-ExecStart=/bin/sh -c 'sleep 540; /usr/bin/systemctl --no-block start getty@tty1.service'
+ExecStart=/bin/sh -c 'sleep 540; /usr/bin/systemctl is-active --quiet sddm.service && exit 0; /usr/bin/systemctl is-active --quiet graphical.target && exit 0; /usr/bin/systemctl --no-block start getty@tty1.service'
 [Install]
 WantedBy=multi-user.target
 UNIT
