@@ -795,29 +795,35 @@ ANIM="$GITHUB_WORKSPACE/ci/fox-boot-animation.mp4"
 [ -s "$ANIM" ] || { echo "FATAL: the animation source $ANIM is missing from the repository"; exit 1; }
 echo "animation source: $(ls -l "$ANIM" | awk '{print $5}') bytes"
 sudo rm -f "$THEME"/anim-*.png
-sudo ffmpeg -v error -i "$ANIM" -vf "fps=7,scale=960:540" -start_number 0 "$THEME/anim-%03d.png" -y
+sudo ffmpeg -v error -i "$ANIM" -vf "fps=5.3,scale=1280:720" -start_number 0 "$THEME/anim-%03d.png" -y
 ANIM_COUNT=$(ls "$THEME"/anim-*.png | wc -l)
-echo "animation frames: $ANIM_COUNT at 960x540"
+echo "animation frames: $ANIM_COUNT at 1280x720"
 [ "$ANIM_COUNT" -ge 30 ] || { echo "FATAL: only $ANIM_COUNT animation frames came out of the video"; exit 1; }
 du -ch "$THEME"/anim-*.png | tail -1
 
 sudo tee "$THEME/mark.script" >/dev/null <<'SPLASH'
 # FOX OS boot splash: the owner's animation, played by plymouth.
 #
-# Rules this file follows, because breaking them is what made the first attempt draw nothing:
-#   * every frame is loaded and placed ONCE, at theme load, into an array of images;
-#   * the refresh callback only swaps the sprite's image when the frame index changes - it
-#     never calls Image(), never calls Scale(), never touches the filesystem;
-#   * the loop plays the clip, holds on the last frame (the lockup) for two seconds, then
-#     starts again, so a long wait is not a frozen picture and the loop always lands on the
-#     lockup rather than cutting away from it;
-#   * if the frames did not load, the theme falls back to the single lockup image and the
-#     FOX OS words, so there is still a fox on screen.
+# The first attempt drew nothing and left the screen on the framebuffer blob. The cause was a
+# for loop written with a global as its counter: this script engine only advances a loop when
+# the counter is a local, so the loop body never ran, no frame was ever loaded, and the theme
+# had nothing to draw. Everything here now follows the shape the vendor theme uses, because
+# that one is known to run in this engine: local loop counters, arrays filled by direct
+# assignment, and images loaded once.
+#
+# Rules this file keeps:
+#   * every frame is loaded and placed ONCE, at theme load;
+#   * the refresh callback only swaps the sprite's image when the frame index changes - it never
+#     calls Image(), never scales, never touches the filesystem;
+#   * the loop plays the clip, holds on the last frame (the lockup) for two seconds, then starts
+#     again, so the loop always lands on the lockup;
+#   * if the frames did not load, the theme falls back to the single 1280x720 lockup image, which
+#     is what build 38 showed and is known to draw.
 Window.SetBackgroundTopColor(0.02, 0.02, 0.05);
 Window.SetBackgroundBottomColor(0.04, 0.05, 0.11);
 
-global.FRAMES = 42;
-global.TICKS_PER_FRAME = 7;     # the refresh runs at about 50 Hz, so 7 ticks is about 7 fps
+global.FRAMES = 32;
+global.TICKS_PER_FRAME = 9;     # the refresh runs at about 50 Hz, so 9 ticks is about 5.5 fps
 global.HOLD_TICKS = 100;        # two seconds on the lockup before the loop starts again
 global.tick = 0;
 global.shown = -1;
@@ -829,72 +835,66 @@ fun pad3(n) {
   return "" + n;
 }
 
-# load everything here, once
-fun load_frames() {
-  global.ok = 1;
-  for (global.i = 0; global.i < global.FRAMES; global.i++) {
-    global.img[global.i] = Image("anim-" + pad3(global.i) + ".png");
-    if (!global.img[global.i]) global.ok = 0;
-  }
-  if (!global.ok) {
-    global.static_mode = 1;
-    global.FRAMES = 1;
-    global.img[0] = Image("f144.png");
-  }
+fun put(sprite, img, x, y) {
+  if (!img) return;
+  sprite.SetImage(img);
+  sprite.SetX(round(x));
+  sprite.SetY(round(y));
 }
 
-global.sprite = Sprite();
-global.caption = Image.Text("FOX OS", 0.62, 0.64, 0.72);
-global.words = Image.Text("FOX OS", 1.0, 0.42, 0.17);
-global.word_sprite = Sprite();
-
-fun centre() {
+fun place(img) {
+  if (!img) return;
   local.sw = Window.GetWidth();
   local.sh = Window.GetHeight();
   if (local.sw < 100) local.sw = 1280;
   if (local.sh < 100) local.sh = 720;
-  local.img = global.img[global.shown];
-  if (!local.img) return;
-  global.sprite.SetX(round((local.sw - local.img.GetWidth()) / 2));
-  global.sprite.SetY(round((local.sh - local.img.GetHeight()) / 2));
-  local.text = global.caption;
-  if (global.static_mode) local.text = global.words;
-  if (!local.text) return;
-  global.word_sprite.SetImage(local.text);
-  global.word_sprite.SetX(round((local.sw - local.text.GetWidth()) / 2));
-  if (global.static_mode) {
-    global.word_sprite.SetY(round((local.sh - local.text.GetHeight()) / 2));
-  } else {
-    global.word_sprite.SetOpacity(0);
+  put(global.sprite, img, (local.sw - img.GetWidth()) / 2, (local.sh - img.GetHeight()) / 2);
+}
+
+# load everything here, once
+global.loaded = 0;
+
+fun load_frames() {
+  for (local.i = 0; local.i < global.FRAMES; local.i++) {
+    global.img[local.i] = Image("anim-" + pad3(local.i) + ".png");
+    if (global.img[local.i]) global.loaded = global.loaded + 1;
+  }
+  # one missing frame is enough to distrust the set: fall back to the single lockup image
+  if (global.loaded != global.FRAMES) {
+    global.static_mode = 1;
+    global.FRAMES = 1;
+    global.loaded = 0;
+    global.img[0] = Image("f144.png");
+    if (global.img[0]) global.loaded = 1;
   }
 }
 
+global.sprite = Sprite();
+
 fun refresh() {
   global.tick = global.tick + 1;
-  if (global.static_mode) {
-    if (global.shown < 0) {
-      global.shown = 0;
-      global.sprite.SetImage(global.img[0]);
-      centre();
-    }
-    return;
+  # a marker that cannot be missed in a screenshot and does not spoil the look: on the very
+  # first tick the background goes one shade lighter and stays there. If a take shows the darker
+  # shade, plymouth never called this function; if it shows the lighter one, the callback runs.
+  if (global.tick == 1) {
+    Window.SetBackgroundTopColor(0.03, 0.03, 0.09);
+    Window.SetBackgroundBottomColor(0.05, 0.06, 0.16);
   }
+  if (global.static_mode) return;
   local.period = global.FRAMES * global.TICKS_PER_FRAME + global.HOLD_TICKS;
   local.p = global.tick - Math.Int(global.tick / local.period) * local.period;
   local.i = Math.Int(local.p / global.TICKS_PER_FRAME);
   if (local.i >= global.FRAMES) local.i = global.FRAMES - 1;
   if (local.i != global.shown) {
     global.shown = local.i;
-    global.sprite.SetImage(global.img[local.i]);
-    centre();
+    place(global.img[local.i]);
   }
 }
 
 load_frames();
-if (global.img[0]) {
+if (global.loaded > 0) {
   global.shown = 0;
-  global.sprite.SetImage(global.img[0]);
-  centre();
+  place(global.img[0]);
 }
 Plymouth.SetRefreshFunction(refresh);
 SPLASH
