@@ -578,7 +578,8 @@ for d in bin_dirs:
         continue
     for dirpath, dirnames, filenames in os.walk(base):
         for fn in filenames:
-            if not fn.endswith(bin_exts):
+            # extension-less executables such as /usr/bin/v7x-store carry the name too
+            if not fn.endswith(bin_exts) and '.' in fn:
                 continue
             f = os.path.join(dirpath, fn)
             try:
@@ -628,11 +629,13 @@ for i, line in enumerate(lines):
                 line = line.rstrip() + ' fox.capture=1'
             if 'console=ttyS0' not in line:
                 line = line.rstrip() + ' console=ttyS0,115200'
+            if 'plymouth.debug' not in line:
+                line = line.rstrip() + ' plymouth.debug'
         else:
             line = (line.replace(' console=ttyS0,115200', '')
                         .replace(' fox.tour=1', '')
-                        .replace(' fox.capture=1', ''))
-        line = line.replace(' plymouth.debug', '')
+                        .replace(' fox.capture=1', '')
+                        .replace(' plymouth.debug', ''))
         for extra in ('plymouth.ignore-serial-consoles', 'consoleblank=0'):
             if extra not in line:
                 line = line.rstrip() + ' ' + extra
@@ -658,16 +661,24 @@ THEME="$R/usr/share/plymouth/themes/mark"
 test -f "$THEME/f144.png" || { echo "FATAL: the splash lockup $THEME/f144.png is missing"; exit 1; }
 sudo tee "$THEME/mark.script" >/dev/null <<'SPLASH'
 # FOX OS boot splash.
-# One image, drawn once, positioned with arithmetic only. Nothing here loads or
-# scales an image after the theme is loaded: doing that per frame is what kept the
-# previous theme from ever finishing a frame.
-ImageDir = "/usr/share/plymouth/themes/mark";
+# Images are loaded by plain name, the way the working v7x theme in this image does
+# it: plymouth resolves a bare name against ImageDir in mark.plymouth, and an
+# absolute path is not resolved the same way. Nothing here loads or scales an image
+# after the theme is loaded.
+# The words are drawn with plymouth's own text engine as well, so the splash is
+# branded even if the PNG never loads: with the image the words sit under it as a
+# caption, without it they sit in the middle of the screen. Which one happened is
+# visible in the take.
 Window.SetBackgroundTopColor(0.02, 0.02, 0.05);
 Window.SetBackgroundBottomColor(0.04, 0.05, 0.11);
 
-logo = Image(ImageDir + "/f144.png");
-sprite = Sprite();
-sprite.SetImage(logo);
+logo = Image("f144.png");
+words = Image.Text("FOX OS", 1.0, 0.42, 0.17);
+caption = Image.Text("FOX OS", 0.62, 0.64, 0.72);
+
+logo_sprite = Sprite();
+if (logo) { logo_sprite.SetImage(logo); }
+word_sprite = Sprite(caption);
 placed = 0;
 
 fun centre () {
@@ -675,12 +686,23 @@ fun centre () {
   sh = Window.GetHeight();
   if (sw < 100) { sw = 1280; }
   if (sh < 100) { sh = 720; }
-  w = logo.GetWidth();
-  h = logo.GetHeight();
-  if (w < 1) { w = 1280; }
-  if (h < 1) { h = 720; }
-  sprite.SetX((sw - w) / 2);
-  sprite.SetY((sh - h) / 2);
+  lw = 1280; lh = 720;
+  if (logo) { lw = logo.GetWidth(); lh = logo.GetHeight(); }
+  logo_sprite.SetX((sw - lw) / 2);
+  logo_sprite.SetY((sh - lh) / 2);
+  if (logo) {
+    word_sprite.SetImage(caption);
+    ww = caption.GetWidth();
+    wh = caption.GetHeight();
+    word_sprite.SetX((sw - ww) / 2);
+    word_sprite.SetY(sh - wh - 48);
+  } else {
+    word_sprite.SetImage(words);
+    ww = words.GetWidth();
+    wh = words.GetHeight();
+    word_sprite.SetX((sw - ww) / 2);
+    word_sprite.SetY((sh - wh) / 2);
+  }
   placed = 1;
 }
 
@@ -711,10 +733,32 @@ head -c 6 casper-initrd; echo " <- cpio magic (expect 070701)"
 # the unpacked initramfs is root-owned: cpio extracted it as root
 sudo rm -rf "$WORK/initrd"
 
+say "10c. plymouth's own account goes to the serial console"
+# plymouthd writes its messages to the journal and to the console it owns, not to the
+# serial port, so the take's serial.log never sees them. This one-shot unit copies
+# them to /dev/ttyS0 right after plymouth quits, which is where serial.log is reading.
+sudo tee "$R/etc/systemd/system/fox-plymouth-log.service" >/dev/null <<'UNIT'
+[Unit]
+Description=copy plymouth's own log to the serial console
+After=plymouth-quit.service plymouth-quit-wait.service
+Wants=plymouth-quit.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "journalctl -b -o cat | grep -i -E 'plymouth|theme|image' | tail -120 > /dev/ttyS0"
+TimeoutStartSec=30s
+
+[Install]
+WantedBy=graphical.target
+UNIT
+sudo mkdir -p "$R/etc/systemd/system/graphical.target.wants"
+sudo ln -sf /etc/systemd/system/fox-plymouth-log.service "$R/etc/systemd/system/graphical.target.wants/fox-plymouth-log.service"
+ls -l "$R/etc/systemd/system/graphical.target.wants/fox-plymouth-log.service"
+
 if [ "$MODE" = release ]; then
   say "10b. release: strip the test hooks"
   sudo rm -f "$R/etc/fox-tour-enabled"
-  for u in fox-tour.service fox-capture.service; do
+  for u in fox-tour.service fox-capture.service fox-plymouth-log.service; do
     sudo rm -f "$R/etc/systemd/system/$u" "$R/etc/systemd/system/graphical.target.wants/$u"
   done
   ls "$R/etc/systemd/system/" | grep -c fox || true
