@@ -800,114 +800,96 @@ echo "animation frames: $ANIM_COUNT at 1280x720"
 [ "$ANIM_COUNT" -ge 30 ] || { echo "FATAL: only $ANIM_COUNT animation frames came out of the video"; exit 1; }
 du -ch "$THEME"/anim-*.png | tail -1
 
-# The frames are loaded as plain top-level globals, one per frame, and never into an
-# array. That is not a style choice: build 41 proved that an array element assigned
-# inside a function does not survive in this script engine. The theme drew its
-# background, the callback ran, and no image ever appeared, because
-# "global.img[i] = Image(...)" evaluates the image and then throws the assignment
-# away - including the one-image fallback, which is why the screen stayed empty.
-# Plain globals assigned at top level are exactly the shape the build 38 theme used,
-# and that one drew.
+# Every name here is a BARE global, not a global.-prefixed one. Build 38's theme - the only
+# one that has ever drawn a pixel on this image - used bare names, and the two builds that
+# used global.-prefixed state drew the background and nothing else: build 41 lost an array
+# element, build 42 lost ninety-six plain globals. This engine keeps bare names assigned at
+# top level, so the frames are loaded that way and the callback reads them by bare name.
+#
+# The background changes twice on purpose, so one take answers whether the frame counter
+# survives between calls: it goes one shade lighter on the first tick and clearly warmer on
+# the tenth. If the tenth-tick shade never appears, a function cannot keep state in this
+# engine, the animation cannot advance, and the static lockup is what we ship.
 SCRIPT="$WORK/mark.script.gen"
 {
   cat <<'HEAD'
 # FOX OS boot splash: the owner's animation, played by plymouth.
 #
-# Shape of this file, and why:
-#   * every frame is one plain global, assigned at top level, once, at theme load;
-#   * the refresh callback only swaps the sprite's image when the frame index
-#     changes - it never calls Image(), never scales, never touches the filesystem;
-#   * the loop plays the clip at his own cadence, holds on the last frame (the
-#     lockup) for two seconds, then starts again, so the loop always lands on it;
-#   * if any frame failed to load, the theme draws the single 1280x720 lockup
-#     instead, which is the picture build 38 shipped and is known to draw.
+#   * every frame is a bare global assigned at top level, once, at theme load;
+#   * the sprite is given its first image at top level, the same way the build 38 theme
+#     did, because that is the only shape proven to draw on this image;
+#   * the refresh callback only swaps the sprite's image when the frame index changes;
+#   * if the first frame did not load, the single 1280x720 lockup is drawn instead.
 Window.SetBackgroundTopColor(0.02, 0.02, 0.05);
 Window.SetBackgroundBottomColor(0.04, 0.05, 0.11);
 
-global.TICKS_PER_FRAME = 3;
-global.HOLD_TICKS = 100;
-global.tick = 0;
-global.shown = -1;
-global.static_mode = 0;
-global.ok = 1;
-global.sprite = Sprite();
+lockup = Image("f144.png");
+sprite = Sprite();
 HEAD
   for i in $(seq 0 $((ANIM_COUNT - 1))); do
-    printf 'global.f%d = Image("anim-%03d.png");\n' "$i" "$i"
-  done
-  printf 'global.lockup = Image("f144.png");\n'
-  for i in $(seq 0 $((ANIM_COUNT - 1))); do
-    printf 'if (!global.f%d) global.ok = 0;\n' "$i"
+    printf 'f%d = Image("anim-%03d.png");\n' "$i" "$i"
   done
   cat <<'MID'
-global.FRAMES = __FRAMES__;
-if (!global.ok || !global.f0) {
-  global.static_mode = 1;
-  global.FRAMES = 1;
+FRAMES = __FRAMES__;
+TICKS = 3;
+HOLD = 100;
+tick = 0;
+shown = 0;
+
+if (f0) {
+  sprite.SetImage(f0);
+  sprite.SetX(0);
+  sprite.SetY(0);
+} else if (lockup) {
+  sprite.SetImage(lockup);
+  sprite.SetX(0);
+  sprite.SetY(0);
 }
 
-fun put(sprite, img, x, y) {
-  if (!img) return;
-  sprite.SetImage(img);
-  sprite.SetX(round(x));
-  sprite.SetY(round(y));
-}
-
-fun place(img) {
-  if (!img) return;
-  local.sw = Window.GetWidth();
-  local.sh = Window.GetHeight();
-  if (local.sw < 100) local.sw = 1280;
-  if (local.sh < 100) local.sh = 720;
-  put(global.sprite, img, (local.sw - img.GetWidth()) / 2, (local.sh - img.GetHeight()) / 2);
+fun image_at(i) {
+MID
+  for i in $(seq 0 $((ANIM_COUNT - 1))); do
+    printf '  if (i == %d) return f%d;\n' "$i" "$i"
+  done
+  cat <<'MID2'
+  return f0;
 }
 
 fun refresh() {
-  global.tick = global.tick + 1;
-  # proof that this function runs at all, and it costs one call: on the first tick the
-  # background goes one shade lighter and stays there. A take that shows the darker
-  # shade means plymouth never called this; the lighter shade means it did.
-  if (global.tick == 1) {
+  tick = tick + 1;
+  if (tick == 1) {
     Window.SetBackgroundTopColor(0.03, 0.03, 0.09);
     Window.SetBackgroundBottomColor(0.05, 0.06, 0.16);
   }
-  if (global.static_mode) return;
-  local.period = global.FRAMES * global.TICKS_PER_FRAME + global.HOLD_TICKS;
-  local.p = global.tick - Math.Int(global.tick / local.period) * local.period;
-  local.i = Math.Int(local.p / global.TICKS_PER_FRAME);
-  if (local.i >= global.FRAMES) local.i = global.FRAMES - 1;
-  if (local.i != global.shown) {
-    global.shown = local.i;
-    place(image_at(local.i));
+  if (tick == 10) {
+    Window.SetBackgroundTopColor(0.07, 0.03, 0.08);
+    Window.SetBackgroundBottomColor(0.11, 0.05, 0.13);
+  }
+  if (!f0) return;
+  period = FRAMES * TICKS + HOLD;
+  p = tick - Math.Int(tick / period) * period;
+  i = Math.Int(p / TICKS);
+  if (i >= FRAMES) i = FRAMES - 1;
+  if (i != shown) {
+    shown = i;
+    sprite.SetImage(image_at(i));
+    sprite.SetX(0);
+    sprite.SetY(0);
   }
 }
-MID
-  echo 'fun image_at(i) {'
-  for i in $(seq 0 $((ANIM_COUNT - 1))); do
-    printf '  if (i == %d) return global.f%d;\n' "$i" "$i"
-  done
-  echo '  return global.f0;'
-  echo '}'
-  cat <<'TAIL'
-if (global.static_mode) {
-  global.shown = 0;
-  place(global.lockup);
-} else {
-  global.shown = 0;
-  place(global.f0);
-}
+
 Plymouth.SetRefreshFunction(refresh);
-TAIL
+MID2
 } > "$SCRIPT"
-sed -i "s/^global.FRAMES = __FRAMES__;/global.FRAMES = $ANIM_COUNT;/" "$SCRIPT"
+sed -i "s/^FRAMES = __FRAMES__;/FRAMES = $ANIM_COUNT;/" "$SCRIPT"
 grep -c . "$SCRIPT"
-grep -n 'global.FRAMES = ' "$SCRIPT"
+grep -n '^FRAMES = ' "$SCRIPT"
 sudo install -m 0644 "$SCRIPT" "$THEME/mark.script"
 ls -l "$THEME/mark.script"
 # the script and the frames must agree: take the count from what ffmpeg just produced, so a
 # re-encoded video can never leave the theme animating only the first N frames
-sudo sed -i "s/^global.FRAMES = [0-9]*;/global.FRAMES = $ANIM_COUNT;/" "$THEME/mark.script"
-grep -n '^global.FRAMES' "$THEME/mark.script"
+sudo sed -i "s/^FRAMES = [0-9]*;/FRAMES = $ANIM_COUNT;/" "$THEME/mark.script"
+grep -n '^FRAMES = ' "$THEME/mark.script"
 sudo find "$THEME" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
 echo "frames kept in the image: $(ls "$THEME"/f*.png | wc -l)"
 echo "animation frames kept in the image: $(ls "$THEME"/anim-*.png | wc -l)"
