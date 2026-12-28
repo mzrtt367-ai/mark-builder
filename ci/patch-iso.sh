@@ -822,7 +822,7 @@ echo "unpacking the source initramfs with: $DEC"
 $DEC "$SRC_INITRD" | sudo cpio -idm --quiet
 test -d usr/share/plymouth/themes/mark || { echo "FATAL: the source initramfs did not unpack (no theme directory)"; exit 1; }
 sudo cp "$WORK/mark.script.new" usr/share/plymouth/themes/mark/mark.script
-mkdir -p etc/systemd/system/plymouth-start.service.d
+sudo mkdir -p etc/systemd/system/plymouth-start.service.d
 sudo cp "$R/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf" etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf
 ls -l etc/systemd/system/plymouth-start.service.d/ || true
 
