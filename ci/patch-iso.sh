@@ -882,6 +882,7 @@ SCRIPT="$WORK/mark.script.gen"
 #   * the sprite is given its first image at top level, the same way the build 38 theme
 #     did, because that is the only shape proven to draw on this image;
 #   * the refresh callback only swaps the sprite's image when the frame index changes;
+#   * the clip plays once and then holds the lockup, so the splash never repeats itself;
 #   * if the first frame did not load, the single 1280x720 lockup is drawn instead.
 Window.SetBackgroundTopColor(0.02, 0.02, 0.05);
 Window.SetBackgroundBottomColor(0.04, 0.05, 0.11);
@@ -895,7 +896,6 @@ HEAD
   cat <<'MID'
 FRAMES = __FRAMES__;
 TICKS = 3;
-HOLD = 100;
 tick = 0;
 shown = 0;
 
@@ -929,9 +929,8 @@ fun refresh() {
     Window.SetBackgroundBottomColor(0.11, 0.05, 0.13);
   }
   if (!f0) return;
-  period = FRAMES * TICKS + HOLD;
-  p = tick - Math.Int(tick / period) * period;
-  i = Math.Int(p / TICKS);
+  # it plays once and then holds the lockup: the index stops at the last frame and never wraps
+  i = Math.Int(tick / TICKS);
   if (i >= FRAMES) i = FRAMES - 1;
   if (i != shown) {
     shown = i;
