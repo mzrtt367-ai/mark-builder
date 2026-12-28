@@ -814,21 +814,136 @@ ls -l "$WORK/tree/casper/initrd"
 # the unpacked initramfs is root-owned: cpio extracted it as root
 sudo rm -rf "$WORK/initrd"
 
-say "10c. plymouth's own account goes to the serial console"
-# plymouthd writes its messages to the journal and to the console it owns, not to the
-# serial port, so the take's serial.log never sees them. This one-shot unit copies
-# them to /dev/ttyS0 right after plymouth quits, which is where serial.log is reading.
+say "12. the dock on the left, and a desktop he can move"
+# Owner: the apps dock belongs on the left edge, in Arabic and in English, and he must be
+# able to move it himself and keep it where he put it. The position is created by the
+# look-and-feel layout script at first login and by an update script for accounts that
+# already have a dock, so both are changed here - that is the one source of truth.
+sudo python3 - "$R" <<'PY3'
+import glob, os, re, sys
+root = sys.argv[1]
+lnf = sorted(glob.glob(os.path.join(root, 'usr/share/plasma/look-and-feel/org.v7x.*.desktop/contents/layouts/org.kde.plasma.desktop-layout.js')))
+for f in lnf:
+    t = open(f, encoding='utf-8', errors='replace').read()
+    o = t
+    t = t.replace('panel.location = "right";', 'panel.location = "left";')
+    t = t.replace('desks[i].writeConfig("arrangement", 1);',
+                  'desks[i].writeConfig("arrangement", 1);' + chr(10) + '        desks[i].writeConfig("locked", false);' + chr(10) + '        desks[i].writeConfig("sortMode", 0);')
+    if t != o:
+        open(f, 'w', encoding='utf-8').write(t)
+        print('layout:', os.path.relpath(f, root), 'dock left' if 'panel.location = "left"' in t else 'no dock change',
+              'icons unlocked' if 'writeConfig("locked", false)' in t else '')
+    else:
+        print('layout unchanged:', os.path.relpath(f, root))
+r90 = os.path.join(root, 'usr/share/plasma/shells/org.kde.plasma.desktop/contents/updates/horusos-r90-dock-right.js')
+if os.path.exists(r90):
+    t = open(r90, encoding='utf-8', errors='replace').read()
+    t2 = t.replace('var EDGE = "right";', 'var EDGE = "left";')
+    if t2 != t:
+        open(r90, 'w', encoding='utf-8').write(t2)
+    m = re.search(r'var EDGE = "([a-z]+)";', t2)
+    print('r90 edge now:', m.group(1) if m else '?')
+PY3
+# For an account that already ran the right-hand script: a new update script, numbered so
+# plasmashell runs it after every horusos-* one (it sorts by file name; "z" is last).
+sudo tee "$R/usr/share/plasma/shells/org.kde.plasma.desktop/contents/updates/zz-fox-r91-dock-left.js" >/dev/null <<'JS'
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// zz-fox-r91-dock-left.js: Plasma shell update script.
+// The owner wants the apps dock on the left edge. The layout script does that for a new
+// account; this moves a dock that is already on the right (or on the bottom) for an account
+// that was set up before, and leaves a dock he moved somewhere else alone. It also makes the
+// desktop icons his: unlocked, unsorted, so a dragged icon stays where he put it.
+// Numbered zz on purpose: plasmashell runs the update scripts in file-name order and the
+// vendor's horusos-r90 script would otherwise move the dock back to the right.
+
+var EDGE = "left";
+var MOVABLE = ["right", "bottom"];
+var TASKS = ["org.v7x.icontasks", "org.kde.plasma.icontasks"];
+var ALIGN_CENTER = 132;
+
+function hasApps(panel) {
+    for (var t = 0; t < TASKS.length; t++) {
+        if (panel.widgets(TASKS[t]).length > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+var list = typeof panels === "function" ? panels() : [];
+var taken = {};
+for (var i = 0; i < list.length; i++) {
+    if (String(list[i].location) === EDGE) {
+        taken[String(list[i].screen)] = true;
+    }
+}
+var moved = 0;
+for (var j = 0; j < list.length; j++) {
+    try {
+        var panel = list[j];
+        if (String(panel.location) === EDGE || !hasApps(panel)) {
+            continue;
+        }
+        if (MOVABLE.indexOf(String(panel.location)) < 0 || taken[String(panel.screen)]) {
+            continue;
+        }
+        panel.location = EDGE;
+        panel.alignment = ALIGN_CENTER;
+        taken[String(panel.screen)] = true;
+        moved++;
+    } catch (e) {
+        print("zz-fox-r91-dock-left.js: " + e);
+    }
+}
+
+var freed = 0;
+var desks = typeof desktops === "function" ? desktops() : [];
+for (var k = 0; k < desks.length; k++) {
+    try {
+        desks[k].currentConfigGroup = ["General"];
+        if (String(desks[k].readConfig("locked", false)) !== "false") {
+            desks[k].writeConfig("locked", false);
+            freed++;
+        }
+        if (String(desks[k].readConfig("sortMode", 0)) !== "0") {
+            desks[k].writeConfig("sortMode", 0);
+            freed++;
+        }
+    } catch (e) {
+        print("zz-fox-r91-dock-left.js: " + e);
+    }
+}
+print("zz-fox-r91-dock-left.js: docks moved left " + moved + ", desktop settings freed " + freed);
+JS
+ls -l "$R/usr/share/plasma/shells/org.kde.plasma.desktop/contents/updates/" | grep -E 'r90|r91' || true
+grep -c 'panel.location = "left"' "$R/usr/share/plasma/look-and-feel/org.v7x.nova.desktop/contents/layouts/org.kde.plasma.desktop-layout.js" || true
+
+say "10c. plymouth's own account, to a file that nothing wipes"
+# The journal copy never landed: the getty resets the serial console in the same second the
+# unit writes to it. So plymouthd writes its own trace to /run, which lives until shutdown,
+# and a unit after boot both uploads it to the harness (the endpoint the capture script uses)
+# and copies it to the serial port as a fallback.
+sudo mkdir -p "$R/etc/systemd/system/plymouth-start.service.d"
+sudo tee "$R/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf" >/dev/null <<'UNIT'
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/plymouthd --mode=boot --pid-file=/run/plymouth/pid --attach-to-session --debug --debug-file=/run/plymouth.log
+UNIT
+cat "$R/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf"
+
 sudo tee "$R/etc/systemd/system/fox-plymouth-log.service" >/dev/null <<'UNIT'
 [Unit]
-Description=copy plymouth's own log to the serial console
-After=plymouth-quit.service plymouth-quit-wait.service
-Wants=plymouth-quit.service
+Description=FOX OS: hand plymouth's own trace to the harness
+# No dependency on the quit at all: the old unit carried Wants=plymouth-quit.service, which
+# started the quit itself the moment the unit ran. It waits on its own instead.
+After=systemd-user-sessions.service
+Wants=systemd-user-sessions.service
 
 [Service]
-Type=oneshot
-ExecStartPre=-/usr/bin/sleep 30
-ExecStart=/bin/sh -c "journalctl -b -o cat | grep -i -E 'plymouth|theme|image|renderer' | tail -160 > /dev/ttyS0"
-TimeoutStartSec=30s
+Type=simple
+ExecStart=/bin/sh -c "sleep 45; if [ -s /run/plymouth.log ]; then curl -sS -m 30 -X POST -H 'X-Fox-Name: plymouth.log' --data-binary @/run/plymouth.log http://10.0.2.2:8899/ || true; cat /run/plymouth.log > /dev/ttyS0; else echo 'FOX: /run/plymouth.log is empty' > /dev/ttyS0; fi"
+TimeoutStartSec=120s
 
 [Install]
 WantedBy=graphical.target
@@ -836,43 +951,115 @@ UNIT
 sudo mkdir -p "$R/etc/systemd/system/graphical.target.wants"
 sudo ln -sf /etc/systemd/system/fox-plymouth-log.service "$R/etc/systemd/system/graphical.target.wants/fox-plymouth-log.service"
 ls -l "$R/etc/systemd/system/graphical.target.wants/fox-plymouth-log.service"
+# the two settings that decide whether our script is read at all, asserted instead of assumed
+grep -n 'ModuleName' "$R/usr/share/plymouth/themes/mark/mark.plymouth"
+grep -n 'ScriptFile' "$R/usr/share/plymouth/themes/mark/mark.plymouth"
+grep -n 'Theme' "$R/etc/plymouth/plymouthd.conf"
+grep -qx 'Theme=mark' "$R/etc/plymouth/plymouthd.conf" || { echo "FATAL: plymouthd.conf does not name the mark theme"; exit 1; }
+grep -q '^ModuleName=script' "$R/usr/share/plymouth/themes/mark/mark.plymouth" || { echo "FATAL: the mark theme does not use the script module"; exit 1; }
 
 say "10d. the splash stays up until the login screen starts"
-# plymouth-quit.service is pulled in by multi-user.target, which this machine reaches about a
-# hundred seconds before sddm: the splash quits there and the console log takes over the screen
-# for the rest of the wait, which is what the take shows. Move the quit, and the wait that pairs
-# with it, to graphical.target, which is only reached when the display manager starts. sddm
-# already orders After=plymouth-quit.service, so the splash is torn down exactly as the greeter
-# draws, and no ordering cycle is created.
+# What ends the splash early, read out of the image: plymouth-quit.service is wanted by
+# multi-user.target and, worse, our own fox-plymouth-log.service carried
+# Wants=plymouth-quit.service - so the splash was ending itself the moment that unit ran.
+# graphical.target is not the greeter's gate either: display-manager.service is not in
+# graphical.target.wants in this image, so graphical.target is reached long before sddm.
+# So: mask the quit outright, and hand the splash over ourselves at the moment the greeter
+# is about to draw.
+sudo ln -sf /dev/null "$R/etc/systemd/system/plymouth-quit.service"
+sudo ln -sf /dev/null "$R/etc/systemd/system/plymouth-quit-wait.service"
 sudo rm -f "$R/usr/lib/systemd/system/multi-user.target.wants/plymouth-quit.service" \
            "$R/usr/lib/systemd/system/multi-user.target.wants/plymouth-quit-wait.service"
-sudo mkdir -p "$R/etc/systemd/system/graphical.target.wants"
-sudo ln -sf /usr/lib/systemd/system/plymouth-quit.service "$R/etc/systemd/system/graphical.target.wants/plymouth-quit.service"
-ls -l "$R/usr/lib/systemd/system/multi-user.target.wants/" | grep -c plymouth || true
-ls -l "$R/etc/systemd/system/graphical.target.wants/" | grep plymouth || true
+ls -l "$R/etc/systemd/system/plymouth-quit.service" "$R/etc/systemd/system/plymouth-quit-wait.service"
 
-# the tour unit carried After=graphical.target and Wants=graphical.target while being pulled in
-# by graphical.target: systemd breaks that cycle by dropping a job, and the tour never ran
+sudo tee "$R/etc/systemd/system/fox-splash-hold.service" >/dev/null <<'UNIT'
+[Unit]
+Description=FOX OS: end the boot splash as the login screen draws
+# Wanted by the greeter under both names, because it is started by unit name in some
+# places and through the display-manager alias in others. Before= both, so the splash is
+# still up while the greeter gets ready and the last frame stays under it.
+DefaultDependencies=no
+After=systemd-user-sessions.service plymouth-start.service
+Before=display-manager.service sddm.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.3; /usr/bin/plymouth quit --retain-splash || true'
+[Install]
+WantedBy=display-manager.service sddm.service
+UNIT
+sudo mkdir -p "$R/etc/systemd/system/display-manager.service.wants" "$R/etc/systemd/system/sddm.service.wants"
+sudo ln -sf /etc/systemd/system/fox-splash-hold.service "$R/etc/systemd/system/display-manager.service.wants/fox-splash-hold.service"
+sudo ln -sf /etc/systemd/system/fox-splash-hold.service "$R/etc/systemd/system/sddm.service.wants/fox-splash-hold.service"
+ls -l "$R/etc/systemd/system/display-manager.service.wants/" "$R/etc/systemd/system/sddm.service.wants/"
+
+# A stuck splash must not be permanent. Eight minutes is past the slowest boot measured on
+# this VM (about 300 s); after that the splash is ended and a text console is opened.
+sudo tee "$R/etc/systemd/system/fox-splash-timeout.service" >/dev/null <<'UNIT'
+[Unit]
+Description=FOX OS: never leave the boot splash up for ever
+DefaultDependencies=no
+After=systemd-user-sessions.service
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'sleep 480; /usr/bin/plymouth --ping && /usr/bin/plymouth quit --retain-splash || true'
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo tee "$R/etc/systemd/system/fox-console-rescue.service" >/dev/null <<'UNIT'
+[Unit]
+Description=FOX OS: a text console if the login screen never arrives
+DefaultDependencies=no
+After=systemd-user-sessions.service fox-splash-timeout.service
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'sleep 540; /usr/bin/systemctl --no-block start getty@tty1.service'
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo ln -sf /etc/systemd/system/fox-splash-timeout.service "$R/etc/systemd/system/multi-user.target.wants/fox-splash-timeout.service"
+sudo ln -sf /etc/systemd/system/fox-console-rescue.service "$R/etc/systemd/system/multi-user.target.wants/fox-console-rescue.service"
+ls -l "$R/etc/systemd/system/multi-user.target.wants/" | grep fox || true
+
+# getty@tty1 is disabled rather than masked, so the rescue unit above can still start it.
+sudo rm -f "$R/etc/systemd/system/getty.target.wants/getty@tty1.service"
+ls "$R/etc/systemd/system/getty.target.wants/" 2>/dev/null | head || true
+
+# the tour unit carried After=graphical.target and Wants=graphical.target while being pulled
+# in by graphical.target: systemd breaks that cycle by dropping a job, and the tour never ran
 sudo tee "$R/etc/systemd/system/fox-tour.service" >/dev/null <<'UNIT'
 [Unit]
 Description=FOX OS capture tour (test builds only)
 ConditionPathExists=/etc/fox-tour-enabled
 After=display-manager.service
-
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/fox-tour.sh
 Restart=no
 TimeoutStartSec=0
-
 [Install]
 WantedBy=graphical.target
 UNIT
-ls -l "$R/etc/systemd/system/fox-tour.service"
+# same cycle in the capture helper, which only ran because of its kernel-line condition
+sudo tee "$R/etc/systemd/system/fox-capture.service" >/dev/null <<'UNIT'
+[Unit]
+Description=FOX OS capture helper (test builds only)
+ConditionKernelCommandLine=fox.capture=1
+After=display-manager.service
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/fox-capture.sh
+Restart=no
+TimeoutStartSec=0
+[Install]
+WantedBy=graphical.target
+UNIT
+ls -l "$R/etc/systemd/system/fox-tour.service" "$R/etc/systemd/system/fox-capture.service" "$R/etc/systemd/system/fox-splash-hold.service"
 
 if [ "$MODE" = release ]; then
   say "10b. release: strip the test hooks"
   sudo rm -f "$R/etc/fox-tour-enabled"
+  sudo rm -rf "$R/etc/systemd/system/plymouth-start.service.d"
   for u in fox-tour.service fox-capture.service fox-plymouth-log.service; do
     sudo rm -f "$R/etc/systemd/system/$u" "$R/etc/systemd/system/graphical.target.wants/$u"
   done
