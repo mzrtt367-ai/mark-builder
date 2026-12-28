@@ -74,6 +74,11 @@ on:
         required: false
         default: "4000"
         type: string
+      cpus:
+        description: "Guest vCPUs (the splash thread needs room; 3 by default)"
+        required: false
+        default: "3"
+        type: string
       boot_direct:
         description: "Boot the ISO's kernel and initrd directly (lets an initrd be patched without rebuilding the ISO)"
         required: false
@@ -265,6 +270,7 @@ jobs:
           LOGIN_AT: ${{ inputs.login_at_seconds }}
           LIVE_PASSWORD: ${{ inputs.password }}
           MEMORY_MB: ${{ inputs.memory_mb }}
+          CPUS: ${{ inputs.cpus }}
           BOOT_DIRECT: ${{ inputs.boot_direct }}
           GUEST_CAPTURE: ${{ inputs.guest_capture }}
           VGA: ${{ inputs.vga }}
@@ -290,6 +296,7 @@ jobs:
             -LoginAtSeconds ([int]$env:LOGIN_AT) `
             -Password $env:LIVE_PASSWORD `
             -MemoryMb ([int]$env:MEMORY_MB) `
+            -Cpus ([int]$env:CPUS) `
             -Kernel $direct.Kernel -Initrd $direct.Initrd -Append $direct.Append `
             -Vga $env:VGA `
             -CapturePort $recv.CapturePort -ReceiveDir $recv.ReceiveDir `
