@@ -691,7 +691,11 @@ lines = p.read_text().split('\n')
 # would be the screen - was never a kernel console: /dev/console stayed on the serial port,
 # and plymouth drops the show-splash request when its console is the serial port. So: kernel
 # parameters first, then the separator, then the arguments that belong to init.
-KERNEL_ORDER = ['quiet', 'splash', 'loglevel=0', 'systemd.show_status=false',
+# plymouth.ignore-serial-consoles is the switch that decides this: with a serial console on
+# the line and no flag, plymouth's own trace says "serial consoles detected, managing them
+# with details forced" and it loads the built-in text theme instead of ours. The flag makes
+# it ignore ttyS0 and draw on tty1.
+KERNEL_ORDER = ['quiet', 'splash', 'plymouth.ignore-serial-consoles', 'loglevel=0', 'systemd.show_status=false',
                 'rd.udev.log_level=3', 'vt.global_cursor_default=0', 'video=1280x720',
                 'consoleblank=0', 'console=ttyS0,115200', 'console=tty0']
 INIT_ONLY = ['fox.tour=1', 'fox.capture=1']
@@ -791,6 +795,119 @@ sudo tee "$R/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf" >/de
 ExecStart=
 ExecStart=/usr/sbin/plymouthd --mode=boot --pid-file=/run/plymouth/pid --attach-to-session --debug --debug-file=/run/plymouth.log
 UNIT
+# ---------------------------------------------------------------------------------------
+# A second way onto the screen that cannot fail the way plymouth can: a pre-rendered raw
+# framebuffer image, generated here from the same artwork as the theme so the two cannot
+# drift, written straight to /dev/fb0 by a hook in the initramfs before the root is
+# switched. 1280x720 BGRA, the resolution the kernel line pins.
+sudo mkdir -p "$R/usr/share/fox"
+python3 - "$THEME/f144.png" "$R/usr/share/fox/boot-fb.raw" <<'PYF'
+import struct, sys, zlib
+
+def read_png(path):
+    d = open(path, 'rb').read()
+    if d[:8] != b'\x89PNG\r\n\x1a\n':
+        raise SystemExit('not a png: ' + path)
+    pos, idat, plte = 8, b'', None
+    w = h = bd = ct = None
+    inter = 0
+    while pos < len(d):
+        ln = struct.unpack('>I', d[pos:pos+4])[0]
+        typ = d[pos+4:pos+8]
+        data = d[pos+8:pos+8+ln]
+        pos += 12 + ln
+        if typ == b'IHDR':
+            w, h, bd, ct, comp, filt, inter = struct.unpack('>IIBBBBB', data)
+        elif typ == b'IDAT':
+            idat += data
+        elif typ == b'PLTE':
+            plte = data
+        elif typ == b'IEND':
+            break
+    if bd != 8 or inter != 0:
+        raise SystemExit('unsupported png (bit depth %s, interlace %s)' % (bd, inter))
+    ch = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ct]
+    raw = zlib.decompress(idat)
+    stride = w * ch
+    out = bytearray(h * stride)
+    prev = bytearray(stride)
+    p = 0
+    for y in range(h):
+        f = raw[p]; p += 1
+        line = bytearray(raw[p:p+stride]); p += stride
+        if f == 1:
+            for i in range(ch, stride): line[i] = (line[i] + line[i-ch]) & 255
+        elif f == 2:
+            for i in range(stride): line[i] = (line[i] + prev[i]) & 255
+        elif f == 3:
+            for i in range(stride):
+                left = line[i-ch] if i >= ch else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 255
+        elif f == 4:
+            for i in range(stride):
+                a = line[i-ch] if i >= ch else 0
+                b = prev[i]
+                c = prev[i-ch] if i >= ch else 0
+                pa, pb, pc = abs(b-c), abs(a-c), abs(a+b-2*c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[i] = (line[i] + pr) & 255
+        out[y*stride:(y+1)*stride] = line
+        prev = line
+    px = bytearray(w*h*4)
+    for y in range(h):
+        for x in range(w):
+            o = (y*w+x)*ch; q = (y*w+x)*4
+            if ct == 6:
+                px[q:q+4] = out[o:o+4]
+            elif ct == 2:
+                px[q:q+3] = out[o:o+3]; px[q+3] = 255
+            elif ct == 0:
+                v = out[o]; px[q] = px[q+1] = px[q+2] = v; px[q+3] = 255
+            elif ct == 4:
+                v = out[o]; px[q] = px[q+1] = px[q+2] = v; px[q+3] = out[o+1]
+            elif ct == 3:
+                i = out[o]; px[q:q+3] = plte[i*3:i*3+3]; px[q+3] = 255
+    return w, h, px
+
+W, H = 1280, 720
+src, dst = sys.argv[1], sys.argv[2]
+sw, sh, sp = read_png(src)
+maxw, maxh = int(W*0.62), int(H*0.72)
+scale = min(maxw/sw, maxh/sh)
+tw, th = max(1, int(sw*scale)), max(1, int(sh*scale))
+ox, oy = (W-tw)//2, (H-th)//2 - int(H*0.02)
+buf = bytearray(W*H*4)
+for y in range(H):
+    t = y/(H-1)
+    r = int((0.02 + 0.02*t)*255)
+    g = int((0.02 + 0.03*t)*255)
+    b = int((0.05 + 0.06*t)*255)
+    buf[y*W*4:(y+1)*W*4] = bytes((b, g, r, 255))*W
+for y in range(th):
+    sy = min(sh-1, int(y/scale))
+    for x in range(tw):
+        sx = min(sw-1, int(x/scale))
+        q = (sy*sw+sx)*4
+        a = sp[q+3]
+        if a == 0:
+            continue
+        dy, dx = oy+y, ox+x
+        if dy < 0 or dy >= H or dx < 0 or dx >= W:
+            continue
+        o = (dy*W+dx)*4
+        if a == 255:
+            buf[o] = sp[q+2]; buf[o+1] = sp[q+1]; buf[o+2] = sp[q]; buf[o+3] = 255
+        else:
+            for k in range(3):
+                buf[o+k] = (sp[q+2-k]*a + buf[o+k]*(255-a))//255
+            buf[o+3] = 255
+open(dst, 'wb').write(bytes(buf))
+print('framebuffer blob: %s bytes, %dx%d BGRA, artwork %dx%d at %d,%d' % (len(buf), W, H, tw, th, ox, oy))
+PYF
+ls -l "$R/usr/share/fox/boot-fb.raw"
+md5sum "$R/usr/share/fox/boot-fb.raw"
+[ "$(stat -c%s "$R/usr/share/fox/boot-fb.raw")" = "3686400" ] || { echo "FATAL: the framebuffer blob is not 1280x720x4"; exit 1; }
+
 sudo find "$THEME" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
 
 echo "frames kept in the image: $(ls "$THEME"/f*.png | wc -l)"
@@ -839,6 +956,36 @@ cat "$IR/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf"
 
 sudo find "$IR/usr/share/plymouth/themes/mark" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
 echo "frames kept in the initramfs: $(ls "$IR"/usr/share/plymouth/themes/mark/f*.png 2>/dev/null | wc -l)"
+# the framebuffer fallback: the blob and a hook that writes it before switch_root
+sudo mkdir -p "$IR/usr/share/fox"
+sudo cp "$WORK/$R/usr/share/fox/boot-fb.raw" "$IR/usr/share/fox/boot-fb.raw"
+ls -l "$IR/usr/share/fox/boot-fb.raw"
+for d in scripts/init-top scripts/init-premount; do
+  sudo mkdir -p "$IR/$d"
+  sudo tee "$IR/$d/zz-fox-fb" >/dev/null <<'FBHOOK'
+#!/bin/sh
+# FOX OS: put the fox on the framebuffer before the root is switched, so the screen is
+# branded even if plymouth never draws. Does nothing when there is no framebuffer.
+FB=/dev/fb0
+BLOB=/usr/share/fox/boot-fb.raw
+[ -s "$BLOB" ] || exit 0
+i=0
+while [ ! -e "$FB" ] && [ "$i" -lt 30 ]; do sleep 0.1; i=$((i+1)); done
+[ -e "$FB" ] || exit 0
+# only paint a framebuffer that matches the blob: 32 bits per pixel, 1280x720
+BPP=$(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null || echo 0)
+VSZ=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo "")
+[ "$BPP" = "32" ] || exit 0
+[ "$VSZ" = "1280,720" ] || exit 0
+cat "$BLOB" > "$FB" 2>/dev/null || true
+exit 0
+FBHOOK
+  sudo chmod 0755 "$IR/$d/zz-fox-fb"
+done
+ls -l "$IR/scripts/init-top/zz-fox-fb" "$IR/scripts/init-premount/zz-fox-fb"
+ls "$IR/scripts" | head -20
+echo "blob inside the rebuilt initramfs: $(grep -a -c 'boot-fb.raw' casper-initrd || true)"
+
 sudo sh -c 'find . | cpio -o -H newc --quiet' > "$WORK/casper-initrd"
 cd "$WORK"
 ls -l casper-initrd
@@ -1022,7 +1169,7 @@ Before=display-manager.service sddm.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'sleep 0.3; /usr/bin/plymouth quit --retain-splash || true'
+ExecStart=/bin/sh -c 'sleep 0.3; /usr/bin/plymouth quit --retain-splash || true; cat /usr/share/fox/boot-fb.raw > /dev/fb0 2>/dev/null || true'
 [Install]
 WantedBy=display-manager.service sddm.service
 UNIT
