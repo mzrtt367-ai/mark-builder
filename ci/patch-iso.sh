@@ -669,6 +669,54 @@ for c in changed:
     print('   ', c)
 PY3
 
+say "9c. the vendor update notice never runs"
+# The card Mizo saw is drawn by v7x-update's own dialog, and its body text is the release notes
+# the vendor keeps in their Firestore - it is not in this image at all, so no text swap reaches
+# it. What we can stop is the card appearing by itself. v7x-update documents the switch:
+# [update] enabled = false turns off the background check and the notification, while the
+# dialog still opens when the user asks for it from the menu. On top of that the user timer
+# and service are masked, so no unit can start a check either. Nothing runs, so nothing can
+# leave an empty window or a spinner behind.
+sudo python3 - "$R" <<'PY3'
+import sys, os, re
+root = sys.argv[1]
+conf = os.path.join(root, 'etc/horusos/update.conf')
+if not os.path.isfile(conf):
+    print('9c: WARNING: %s is missing, the notice switch could not be set' % conf)
+else:
+    out, section, changed = [], None, []
+    for line in open(conf, encoding='utf-8').read().split('\n'):
+        s = line.strip()
+        if s.startswith('[') and s.endswith(']'):
+            section = s[1:-1]
+        if section == 'update':
+            m = re.match(r'^(\s*)(enabled|new_apps)(\s*)=(\s*)(true|True|yes|1)\s*$', line)
+            if m:
+                line = '%s%s%s=%sfalse' % (m.group(1), m.group(2), m.group(3), m.group(4))
+                changed.append(m.group(2))
+        out.append(line)
+    open(conf, 'w', encoding='utf-8').write('\n'.join(out))
+    print('9c: update.conf switches turned off:', ', '.join(changed) or 'NONE FOUND')
+    shown = False
+    for line in open(conf, encoding='utf-8'):
+        s = line.strip()
+        if s.startswith('['):
+            shown = (s == '[update]')
+        if shown and s:
+            print('    ', s)
+PY3
+sudo mkdir -p "$R/etc/systemd/user" "$R/etc/systemd/user/timers.target.wants"
+# a mask is a symlink to /dev/null; it wins over the enablement link and over any start request
+for u in v7x-update-check.timer v7x-update-check.service; do
+  sudo rm -f "$R/etc/systemd/user/$u"
+  sudo ln -sfn /dev/null "$R/etc/systemd/user/$u"
+done
+sudo rm -f "$R/etc/systemd/user/timers.target.wants/v7x-update-check.timer"
+echo "masked units:"
+ls -l "$R/etc/systemd/user/" | grep -E 'v7x-update-check' || true
+echo "timer enablement links left: $(ls "$R/etc/systemd/user/timers.target.wants/" 2>/dev/null | grep -c v7x-update-check || true)"
+grep -n 'enabled\|new_apps' "$R/etc/horusos/update.conf" | head -6
+
 say "10. the kernel command line ($MODE)"
 # Two things decide whether plymouth shows anything at all:
 #   * which console /dev/console is. The kernel takes the LAST console= as /dev/console.
