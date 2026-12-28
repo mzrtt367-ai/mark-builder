@@ -736,184 +736,123 @@ sudo apt-get install -y -qq cpio >/dev/null 2>&1 || true
 command -v cpio >/dev/null || { echo "FATAL: cpio is not available, cannot rebuild the initramfs"; exit 1; }
 THEME="$R/usr/share/plymouth/themes/mark"
 test -f "$THEME/f144.png" || { echo "FATAL: the splash lockup $THEME/f144.png is missing"; exit 1; }
+
+# The owner's own animation, frame for frame. 144 frames at 24 fps is 6.0 s; we keep 42 of
+# them (7 fps) at 960x540. That is 42 x 960 x 540 x 4 = 87 MB decoded, inside the 100 MB
+# budget, and 7 fps is enough for a clip that is mostly slow line work. The frames are
+# scaled once here, by ffmpeg, so plymouth never scales anything at run time.
+command -v ffmpeg >/dev/null || sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1 || true
+command -v ffmpeg >/dev/null || { echo "FATAL: ffmpeg is not available, cannot cut the animation frames"; exit 1; }
+ANIM="$GITHUB_WORKSPACE/ci/fox-boot-animation.mp4"
+[ -s "$ANIM" ] || { echo "FATAL: the animation source $ANIM is missing from the repository"; exit 1; }
+echo "animation source: $(ls -l "$ANIM" | awk '{print $5}') bytes"
+sudo rm -f "$THEME"/anim-*.png
+sudo ffmpeg -v error -i "$ANIM" -vf "fps=7,scale=960:540" -start_number 0 "$THEME/anim-%03d.png" -y
+ANIM_COUNT=$(ls "$THEME"/anim-*.png | wc -l)
+echo "animation frames: $ANIM_COUNT at 960x540"
+[ "$ANIM_COUNT" -ge 30 ] || { echo "FATAL: only $ANIM_COUNT animation frames came out of the video"; exit 1; }
+du -ch "$THEME"/anim-*.png | tail -1
+
 sudo tee "$THEME/mark.script" >/dev/null <<'SPLASH'
-# FOX OS boot splash.
-# Images are loaded by plain name, the way the working v7x theme in this image does
-# it: plymouth resolves a bare name against ImageDir in mark.plymouth, and an
-# absolute path is not resolved the same way. Nothing here loads or scales an image
-# after the theme is loaded.
-# The words are drawn with plymouth's own text engine as well, so the splash is
-# branded even if the PNG never loads: with the image the words sit under it as a
-# caption, without it they sit in the middle of the screen. Which one happened is
-# visible in the take.
+# FOX OS boot splash: the owner's animation, played by plymouth.
+#
+# Rules this file follows, because breaking them is what made the first attempt draw nothing:
+#   * every frame is loaded and placed ONCE, at theme load, into an array of images;
+#   * the refresh callback only swaps the sprite's image when the frame index changes - it
+#     never calls Image(), never calls Scale(), never touches the filesystem;
+#   * the loop plays the clip, holds on the last frame (the lockup) for two seconds, then
+#     starts again, so a long wait is not a frozen picture and the loop always lands on the
+#     lockup rather than cutting away from it;
+#   * if the frames did not load, the theme falls back to the single lockup image and the
+#     FOX OS words, so there is still a fox on screen.
 Window.SetBackgroundTopColor(0.02, 0.02, 0.05);
 Window.SetBackgroundBottomColor(0.04, 0.05, 0.11);
 
-logo = Image("f144.png");
-words = Image.Text("FOX OS", 1.0, 0.42, 0.17);
-caption = Image.Text("FOX OS", 0.62, 0.64, 0.72);
+global.FRAMES = 42;
+global.TICKS_PER_FRAME = 7;     # the refresh runs at about 50 Hz, so 7 ticks is about 7 fps
+global.HOLD_TICKS = 100;        # two seconds on the lockup before the loop starts again
+global.tick = 0;
+global.shown = -1;
+global.static_mode = 0;
 
-logo_sprite = Sprite();
-if (logo) { logo_sprite.SetImage(logo); }
-word_sprite = Sprite(caption);
-placed = 0;
+fun pad3(n) {
+  if (n < 10) return "00" + n;
+  if (n < 100) return "0" + n;
+  return "" + n;
+}
 
-fun centre () {
-  sw = Window.GetWidth();
-  sh = Window.GetHeight();
-  if (sw < 100) { sw = 1280; }
-  if (sh < 100) { sh = 720; }
-  lw = 1280; lh = 720;
-  if (logo) { lw = logo.GetWidth(); lh = logo.GetHeight(); }
-  logo_sprite.SetX((sw - lw) / 2);
-  logo_sprite.SetY((sh - lh) / 2);
-  if (logo) {
-    word_sprite.SetImage(caption);
-    ww = caption.GetWidth();
-    wh = caption.GetHeight();
-    word_sprite.SetX((sw - ww) / 2);
-    word_sprite.SetY(sh - wh - 48);
-  } else {
-    word_sprite.SetImage(words);
-    ww = words.GetWidth();
-    wh = words.GetHeight();
-    word_sprite.SetX((sw - ww) / 2);
-    word_sprite.SetY((sh - wh) / 2);
+# load everything here, once
+fun load_frames() {
+  global.ok = 1;
+  for (global.i = 0; global.i < global.FRAMES; global.i++) {
+    global.img[global.i] = Image("anim-" + pad3(global.i) + ".png");
+    if (!global.img[global.i]) global.ok = 0;
   }
-  placed = 1;
+  if (!global.ok) {
+    global.static_mode = 1;
+    global.FRAMES = 1;
+    global.img[0] = Image("f144.png");
+  }
 }
 
-fun refresh_callback () {
-  if (placed == 0) { centre(); }
+global.sprite = Sprite();
+global.caption = Image.Text("FOX OS", 0.62, 0.64, 0.72);
+global.words = Image.Text("FOX OS", 1.0, 0.42, 0.17);
+global.word_sprite = Sprite();
+
+fun centre() {
+  local.sw = Window.GetWidth();
+  local.sh = Window.GetHeight();
+  if (local.sw < 100) local.sw = 1280;
+  if (local.sh < 100) local.sh = 720;
+  local.img = global.img[global.shown];
+  if (!local.img) return;
+  global.sprite.SetX(round((local.sw - local.img.GetWidth()) / 2));
+  global.sprite.SetY(round((local.sh - local.img.GetHeight()) / 2));
+  local.text = global.caption;
+  if (global.static_mode) local.text = global.words;
+  if (!local.text) return;
+  global.word_sprite.SetImage(local.text);
+  global.word_sprite.SetX(round((local.sw - local.text.GetWidth()) / 2));
+  if (global.static_mode) {
+    global.word_sprite.SetY(round((local.sh - local.text.GetHeight()) / 2));
+  } else {
+    global.word_sprite.SetOpacity(0);
+  }
 }
-Plymouth.SetRefreshFunction(refresh_callback);
-centre();
+
+fun refresh() {
+  global.tick = global.tick + 1;
+  if (global.static_mode) {
+    if (global.shown < 0) {
+      global.shown = 0;
+      global.sprite.SetImage(global.img[0]);
+      centre();
+    }
+    return;
+  }
+  local.period = global.FRAMES * global.TICKS_PER_FRAME + global.HOLD_TICKS;
+  local.p = global.tick - Math.Int(global.tick / local.period) * local.period;
+  local.i = Math.Int(local.p / global.TICKS_PER_FRAME);
+  if (local.i >= global.FRAMES) local.i = global.FRAMES - 1;
+  if (local.i != global.shown) {
+    global.shown = local.i;
+    global.sprite.SetImage(global.img[local.i]);
+    centre();
+  }
+}
+
+load_frames();
+if (global.img[0]) {
+  global.shown = 0;
+  global.sprite.SetImage(global.img[0]);
+  centre();
+}
+Plymouth.SetRefreshFunction(refresh);
 SPLASH
-# the initramfs has its own plymouth-start.service, so the drop-in has to exist there as well
-sudo mkdir -p "$R/etc/systemd/system/plymouth-start.service.d"
-sudo tee "$R/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf" >/dev/null <<'UNIT'
-[Service]
-ExecStart=
-ExecStart=/usr/sbin/plymouthd --mode=boot --pid-file=/run/plymouth/pid --attach-to-session --debug --debug-file=/run/plymouth.log
-UNIT
-# ---------------------------------------------------------------------------------------
-# A second way onto the screen that cannot fail the way plymouth can: a pre-rendered raw
-# framebuffer image, generated here from the same artwork as the theme so the two cannot
-# drift, written straight to /dev/fb0 by a hook in the initramfs before the root is
-# switched. 1280x720 BGRA, the resolution the kernel line pins.
-sudo mkdir -p "$R/usr/share/fox"
-python3 - "$THEME/f144.png" "$WORK/boot-fb.raw" <<'PYF'
-import struct, sys, zlib
-
-def read_png(path):
-    d = open(path, 'rb').read()
-    if d[:8] != b'\x89PNG\r\n\x1a\n':
-        raise SystemExit('not a png: ' + path)
-    pos, idat, plte = 8, b'', None
-    w = h = bd = ct = None
-    inter = 0
-    while pos < len(d):
-        ln = struct.unpack('>I', d[pos:pos+4])[0]
-        typ = d[pos+4:pos+8]
-        data = d[pos+8:pos+8+ln]
-        pos += 12 + ln
-        if typ == b'IHDR':
-            w, h, bd, ct, comp, filt, inter = struct.unpack('>IIBBBBB', data)
-        elif typ == b'IDAT':
-            idat += data
-        elif typ == b'PLTE':
-            plte = data
-        elif typ == b'IEND':
-            break
-    if bd != 8 or inter != 0:
-        raise SystemExit('unsupported png (bit depth %s, interlace %s)' % (bd, inter))
-    ch = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ct]
-    raw = zlib.decompress(idat)
-    stride = w * ch
-    out = bytearray(h * stride)
-    prev = bytearray(stride)
-    p = 0
-    for y in range(h):
-        f = raw[p]; p += 1
-        line = bytearray(raw[p:p+stride]); p += stride
-        if f == 1:
-            for i in range(ch, stride): line[i] = (line[i] + line[i-ch]) & 255
-        elif f == 2:
-            for i in range(stride): line[i] = (line[i] + prev[i]) & 255
-        elif f == 3:
-            for i in range(stride):
-                left = line[i-ch] if i >= ch else 0
-                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 255
-        elif f == 4:
-            for i in range(stride):
-                a = line[i-ch] if i >= ch else 0
-                b = prev[i]
-                c = prev[i-ch] if i >= ch else 0
-                pa, pb, pc = abs(b-c), abs(a-c), abs(a+b-2*c)
-                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
-                line[i] = (line[i] + pr) & 255
-        out[y*stride:(y+1)*stride] = line
-        prev = line
-    px = bytearray(w*h*4)
-    for y in range(h):
-        for x in range(w):
-            o = (y*w+x)*ch; q = (y*w+x)*4
-            if ct == 6:
-                px[q:q+4] = out[o:o+4]
-            elif ct == 2:
-                px[q:q+3] = out[o:o+3]; px[q+3] = 255
-            elif ct == 0:
-                v = out[o]; px[q] = px[q+1] = px[q+2] = v; px[q+3] = 255
-            elif ct == 4:
-                v = out[o]; px[q] = px[q+1] = px[q+2] = v; px[q+3] = out[o+1]
-            elif ct == 3:
-                i = out[o]; px[q:q+3] = plte[i*3:i*3+3]; px[q+3] = 255
-    return w, h, px
-
-W, H = 1280, 720
-src, dst = sys.argv[1], sys.argv[2]
-sw, sh, sp = read_png(src)
-maxw, maxh = int(W*0.62), int(H*0.72)
-scale = min(maxw/sw, maxh/sh)
-tw, th = max(1, int(sw*scale)), max(1, int(sh*scale))
-ox, oy = (W-tw)//2, (H-th)//2 - int(H*0.02)
-buf = bytearray(W*H*4)
-for y in range(H):
-    t = y/(H-1)
-    r = int((0.02 + 0.02*t)*255)
-    g = int((0.02 + 0.03*t)*255)
-    b = int((0.05 + 0.06*t)*255)
-    buf[y*W*4:(y+1)*W*4] = bytes((b, g, r, 255))*W
-for y in range(th):
-    sy = min(sh-1, int(y/scale))
-    for x in range(tw):
-        sx = min(sw-1, int(x/scale))
-        q = (sy*sw+sx)*4
-        a = sp[q+3]
-        if a == 0:
-            continue
-        dy, dx = oy+y, ox+x
-        if dy < 0 or dy >= H or dx < 0 or dx >= W:
-            continue
-        o = (dy*W+dx)*4
-        if a == 255:
-            buf[o] = sp[q+2]; buf[o+1] = sp[q+1]; buf[o+2] = sp[q]; buf[o+3] = 255
-        else:
-            for k in range(3):
-                buf[o+k] = (sp[q+2-k]*a + buf[o+k]*(255-a))//255
-            buf[o+3] = 255
-open(dst, 'wb').write(bytes(buf))
-print('framebuffer blob: %s bytes, %dx%d BGRA, artwork %dx%d at %d,%d' % (len(buf), W, H, tw, th, ox, oy))
-PYF
-ls -l "$WORK/boot-fb.raw"
-md5sum "$WORK/boot-fb.raw"
-[ "$(stat -c%s "$WORK/boot-fb.raw")" = "3686400" ] || { echo "FATAL: the framebuffer blob is not 1280x720x4"; exit 1; }
-sudo install -m 0644 "$WORK/boot-fb.raw" "$R/usr/share/fox/boot-fb.raw"
-ls -l "$R/usr/share/fox/boot-fb.raw"
-
 sudo find "$THEME" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
-
 echo "frames kept in the image: $(ls "$THEME"/f*.png | wc -l)"
+echo "animation frames kept in the image: $(ls "$THEME"/anim-*.png | wc -l)"
 grep -c . "$THEME/mark.script"
 
 say "11b. the splash that actually runs is the copy inside the initramfs"
@@ -957,6 +896,8 @@ UNIT
 ls -l "$IR/etc/systemd/system/plymouth-start.service.d/"
 cat "$IR/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf"
 
+sudo cp "$R/usr/share/plymouth/themes/mark/"anim-*.png "$IR/usr/share/plymouth/themes/mark/"
+echo "animation frames in the initramfs: $(ls "$IR"/usr/share/plymouth/themes/mark/anim-*.png 2>/dev/null | wc -l)"
 sudo find "$IR/usr/share/plymouth/themes/mark" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
 echo "frames kept in the initramfs: $(ls "$IR"/usr/share/plymouth/themes/mark/f*.png 2>/dev/null | wc -l)"
 # the framebuffer fallback: the blob and a hook that writes it before switch_root
