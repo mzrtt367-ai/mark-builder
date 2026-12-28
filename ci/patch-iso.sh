@@ -898,10 +898,136 @@ if (global.img[0]) {
 }
 Plymouth.SetRefreshFunction(refresh);
 SPLASH
+# the script and the frames must agree: take the count from what ffmpeg just produced, so a
+# re-encoded video can never leave the theme animating the first 42 frames of 50
+sudo sed -i "s/^global.FRAMES = [0-9]*;/global.FRAMES = $ANIM_COUNT;/" "$THEME/mark.script"
+grep -n '^global.FRAMES' "$THEME/mark.script"
 sudo find "$THEME" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
 echo "frames kept in the image: $(ls "$THEME"/f*.png | wc -l)"
 echo "animation frames kept in the image: $(ls "$THEME"/anim-*.png | wc -l)"
 grep -c . "$THEME/mark.script"
+# the initramfs has its own plymouth-start.service, so the drop-in has to exist there as well
+sudo mkdir -p "$R/etc/systemd/system/plymouth-start.service.d"
+sudo tee "$R/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf" >/dev/null <<'UNIT'
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/plymouthd --mode=boot --pid-file=/run/plymouth/pid --attach-to-session --debug --debug-file=/run/plymouth.log
+UNIT
+# ---------------------------------------------------------------------------------------
+# A second way onto the screen that cannot fail the way plymouth can: a pre-rendered raw
+# framebuffer image, generated here from the same artwork as the theme so the two cannot
+# drift, written straight to /dev/fb0 by a hook in the initramfs before the root is
+# switched. 1280x720 BGRA, the resolution the kernel line pins.
+sudo mkdir -p "$R/usr/share/fox"
+python3 - "$THEME/f144.png" "$WORK/boot-fb.raw" <<'PYF'
+import struct, sys, zlib
+
+def read_png(path):
+    d = open(path, 'rb').read()
+    if d[:8] != b'\x89PNG\r\n\x1a\n':
+        raise SystemExit('not a png: ' + path)
+    pos, idat, plte = 8, b'', None
+    w = h = bd = ct = None
+    inter = 0
+    while pos < len(d):
+        ln = struct.unpack('>I', d[pos:pos+4])[0]
+        typ = d[pos+4:pos+8]
+        data = d[pos+8:pos+8+ln]
+        pos += 12 + ln
+        if typ == b'IHDR':
+            w, h, bd, ct, comp, filt, inter = struct.unpack('>IIBBBBB', data)
+        elif typ == b'IDAT':
+            idat += data
+        elif typ == b'PLTE':
+            plte = data
+        elif typ == b'IEND':
+            break
+    if bd != 8 or inter != 0:
+        raise SystemExit('unsupported png (bit depth %s, interlace %s)' % (bd, inter))
+    ch = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ct]
+    raw = zlib.decompress(idat)
+    stride = w * ch
+    out = bytearray(h * stride)
+    prev = bytearray(stride)
+    p = 0
+    for y in range(h):
+        f = raw[p]; p += 1
+        line = bytearray(raw[p:p+stride]); p += stride
+        if f == 1:
+            for i in range(ch, stride): line[i] = (line[i] + line[i-ch]) & 255
+        elif f == 2:
+            for i in range(stride): line[i] = (line[i] + prev[i]) & 255
+        elif f == 3:
+            for i in range(stride):
+                left = line[i-ch] if i >= ch else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 255
+        elif f == 4:
+            for i in range(stride):
+                a = line[i-ch] if i >= ch else 0
+                b = prev[i]
+                c = prev[i-ch] if i >= ch else 0
+                pa, pb, pc = abs(b-c), abs(a-c), abs(a+b-2*c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[i] = (line[i] + pr) & 255
+        out[y*stride:(y+1)*stride] = line
+        prev = line
+    px = bytearray(w*h*4)
+    for y in range(h):
+        for x in range(w):
+            o = (y*w+x)*ch; q = (y*w+x)*4
+            if ct == 6:
+                px[q:q+4] = out[o:o+4]
+            elif ct == 2:
+                px[q:q+3] = out[o:o+3]; px[q+3] = 255
+            elif ct == 0:
+                v = out[o]; px[q] = px[q+1] = px[q+2] = v; px[q+3] = 255
+            elif ct == 4:
+                v = out[o]; px[q] = px[q+1] = px[q+2] = v; px[q+3] = out[o+1]
+            elif ct == 3:
+                i = out[o]; px[q:q+3] = plte[i*3:i*3+3]; px[q+3] = 255
+    return w, h, px
+
+W, H = 1280, 720
+src, dst = sys.argv[1], sys.argv[2]
+sw, sh, sp = read_png(src)
+maxw, maxh = int(W*0.62), int(H*0.72)
+scale = min(maxw/sw, maxh/sh)
+tw, th = max(1, int(sw*scale)), max(1, int(sh*scale))
+ox, oy = (W-tw)//2, (H-th)//2 - int(H*0.02)
+buf = bytearray(W*H*4)
+for y in range(H):
+    t = y/(H-1)
+    r = int((0.02 + 0.02*t)*255)
+    g = int((0.02 + 0.03*t)*255)
+    b = int((0.05 + 0.06*t)*255)
+    buf[y*W*4:(y+1)*W*4] = bytes((b, g, r, 255))*W
+for y in range(th):
+    sy = min(sh-1, int(y/scale))
+    for x in range(tw):
+        sx = min(sw-1, int(x/scale))
+        q = (sy*sw+sx)*4
+        a = sp[q+3]
+        if a == 0:
+            continue
+        dy, dx = oy+y, ox+x
+        if dy < 0 or dy >= H or dx < 0 or dx >= W:
+            continue
+        o = (dy*W+dx)*4
+        if a == 255:
+            buf[o] = sp[q+2]; buf[o+1] = sp[q+1]; buf[o+2] = sp[q]; buf[o+3] = 255
+        else:
+            for k in range(3):
+                buf[o+k] = (sp[q+2-k]*a + buf[o+k]*(255-a))//255
+            buf[o+3] = 255
+open(dst, 'wb').write(bytes(buf))
+print('framebuffer blob: %s bytes, %dx%d BGRA, artwork %dx%d at %d,%d' % (len(buf), W, H, tw, th, ox, oy))
+PYF
+ls -l "$WORK/boot-fb.raw"
+md5sum "$WORK/boot-fb.raw"
+[ "$(stat -c%s "$WORK/boot-fb.raw")" = "3686400" ] || { echo "FATAL: the framebuffer blob is not 1280x720x4"; exit 1; }
+sudo install -m 0644 "$WORK/boot-fb.raw" "$R/usr/share/fox/boot-fb.raw"
+ls -l "$R/usr/share/fox/boot-fb.raw"
+
 
 say "11b. the splash that actually runs is the copy inside the initramfs"
 # keep a copy outside the tree: the next steps change directory, and THEME is relative
