@@ -1,9 +1,18 @@
 <#
   Boots an ISO under QEMU with software emulation and captures the emulated
-  VGA to a numbered series of PPM frames.
+  VGA to a numbered series of frames.
 
   No KVM, no nested virtualization: -accel tcg only, so this runs on a stock
   GitHub windows-latest runner.
+
+  Frames are written as PNG by default: QEMU writes PNG natively (7.1 and later)
+  and it is a few hundred KB per frame instead of the 2.7 MB of a raw PPM, which
+  is what filled the disk and made two captures hang silently. If this QEMU has
+  no PNG support the script notices on the first frame and falls back to PPM.
+
+  The capture stops itself, with a message and the free-space figure, when frames
+  stop appearing or the output drive runs low. It never sits waiting on a dead
+  QEMU until the job timeout.
 #>
 param(
   [Parameter(Mandatory = $true)][string]$IsoPath,
@@ -11,6 +20,7 @@ param(
   [int]$CaptureMinutes = 20,
   [int]$FrameSeconds = 15,
   [int]$FrameDelayMs = 0,
+  [string]$FrameFormat = 'png',
   [int]$LoginAtSeconds = 0,
   [string]$Password = '',
   [switch]$KeepUnchanged,
@@ -35,6 +45,13 @@ function Log([string]$msg) {
   $line = "{0} {1}" -f (Get-Date).ToString('HH:mm:ss'), $msg
   Write-Host $line
   Add-Content -Path $log -Value $line
+}
+
+function Free-GB([string]$path) {
+  try {
+    $d = (Split-Path -Qualifier (Resolve-Path $path).Path).TrimEnd(':')
+    return [math]::Round((Get-PSDrive -Name $d).Free / 1GB, 2)
+  } catch { return -1 }
 }
 
 $qemu = (Get-Command qemu-system-x86_64.exe -ErrorAction SilentlyContinue).Source
@@ -130,7 +147,9 @@ function Send-Monitor([string]$cmd) {
 
 $delayMs = if ($FrameDelayMs -gt 0) { $FrameDelayMs } else { $FrameSeconds * 1000 }
 $total = [int](($CaptureMinutes * 60 * 1000) / $delayMs)
-Log "capturing up to $total frames, one every $delayMs ms"
+$ext = if ($FrameFormat -eq 'ppm') { 'ppm' } else { 'png' }
+Log "capturing up to $total frames, one every $delayMs ms, as $ext"
+Log "free space on the output drive: $(Free-GB $OutDir) GB"
 
 function Send-Key([string]$k) {
   Send-Monitor "sendkey $k"
@@ -141,9 +160,12 @@ $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $prevHash = ''
 $kept = 0
 $dropped = 0
+$missing = 0
 $loggedIn = $false
+$fmtChecked = $false
+$abort = ''
 for ($n = 0; $n -lt $total; $n++) {
-  $file = Join-Path $OutDir ("frame_{0:d4}.ppm" -f $n)
+  $file = Join-Path $OutDir ("frame_{0:d4}.{1}" -f $n, $ext)
   $arg = $file
   if ($arg -match ' ') { $arg = '"' + $arg + '"' }
   Send-Monitor "screendump $arg"
@@ -152,10 +174,51 @@ for ($n = 0; $n -lt $total; $n++) {
     break
   }
   Start-Sleep -Milliseconds 250
-  if ((Test-Path $file) -and -not $KeepUnchanged) {
-    $h = (Get-FileHash $file -Algorithm SHA256).Hash
-    if ($h -eq $prevHash) { Remove-Item $file -Force; $dropped++ } else { $prevHash = $h; $kept++ }
-  } elseif (Test-Path $file) { $kept++ }
+
+  if (-not (Test-Path $file)) {
+    # screendump wrote nothing. On a full disk QEMU says nothing and the file simply
+    # never appears, which is exactly how the last two runs hung. Count it, and stop.
+    $missing++
+    if ($missing -ge 40) {
+      $abort = "no frame written for $missing attempts (about $([int]($missing * $delayMs / 1000)) s)"
+      Log "ERROR: $abort"
+      Log "ERROR: free space on the output drive: $(Free-GB $OutDir) GB"
+      Log "ERROR: last frame written was frame $($n - $missing)"
+      break
+    }
+  } else {
+    $missing = 0
+    if (-not $fmtChecked) {
+      # If this QEMU has no PNG support it still writes a PPM into the .png name.
+      # Read the magic and switch the whole run to the format it actually produces.
+      $head = [IO.File]::ReadAllBytes($file)[0..7]
+      $isPng = ($head[0] -eq 0x89 -and $head[1] -eq 0x50 -and $head[2] -eq 0x4E -and $head[3] -eq 0x47)
+      if ($ext -eq 'png' -and -not $isPng) {
+        Log "WARNING: screendump is not writing PNG on this QEMU, switching to PPM frames"
+        $moved = Join-Path $OutDir ("frame_{0:d4}.ppm" -f $n)
+        Move-Item -Force $file $moved
+        $file = $moved
+        $ext = 'ppm'
+      } else {
+        Log "frame format: $ext"
+      }
+      $fmtChecked = $true
+    }
+    if (-not $KeepUnchanged) {
+      $h = (Get-FileHash $file -Algorithm SHA256).Hash
+      if ($h -eq $prevHash) { Remove-Item $file -Force; $dropped++ } else { $prevHash = $h; $kept++ }
+    } else { $kept++ }
+  }
+
+  if ($n -gt 0 -and ($n % 60) -eq 0) {
+    $free = Free-GB $OutDir
+    Log "frame $n of $total  free on the output drive: $free GB"
+    if ($free -ge 0 -and $free -lt 0.2) {
+      $abort = "the output drive is down to $free GB"
+      Log "ERROR: $abort, stopping before it fills"
+      break
+    }
+  }
 
   if (-not $loggedIn -and $LoginAtSeconds -gt 0 -and $sw.Elapsed.TotalSeconds -ge $LoginAtSeconds) {
     Log "typing the password at $([math]::Round($sw.Elapsed.TotalSeconds)) s"
@@ -192,9 +255,15 @@ if ($recvJob) {
   Log "guest pushed $($got.Count) files"
 }
 
-$frames = @(Get-ChildItem -Path $OutDir -Filter 'frame_*.ppm')
-Log "frames kept: $kept (dropped $dropped unchanged)"
+$frames = @(Get-ChildItem -Path $OutDir -Filter 'frame_*')
+$bytes = ($frames | Measure-Object Length -Sum).Sum
+Log "frames kept: $($frames.Count) ($kept kept, $dropped dropped unchanged)  $([math]::Round($bytes/1MB,1)) MB"
+Log "free space at the end: $(Free-GB $OutDir) GB"
 Log "wall clock: $([math]::Round($sw.Elapsed.TotalSeconds)) s"
+if (-not [string]::IsNullOrWhiteSpace($abort)) {
+  Log "ERROR: capture aborted: $abort"
+  exit 1
+}
 if ($frames.Count -eq 0) {
   Log "ERROR: no frames captured"
   exit 1
