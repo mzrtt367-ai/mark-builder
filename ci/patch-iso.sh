@@ -220,7 +220,7 @@ case "$PW_HASH" in
 esac
 if sudo grep -q "^${AUSER}:" "$R/etc/shadow"; then
   sudo sed -i "s|^${AUSER}:[^:]*:|${AUSER}:${PW_HASH}:|" "$R/etc/shadow"
-  sudo grep -c "^${AUSER}:[$]6[$]" "$R/etc/shadow" | sed 's/^/shadow entries rewritten: /'
+  sudo grep -c "^${AUSER}:[$]6[$]" "$R/etc/shadow" | sed 's/^/shadow entries rewritten: /' || true
 else
   echo "no ${AUSER} entry in the squashed shadow; the boot unit will set it"
 fi
@@ -250,7 +250,7 @@ sudo mkdir -p "$R/etc/systemd/system/display-manager.service.wants" "$R/etc/syst
 sudo ln -sf /etc/systemd/system/fox-set-password.service "$R/etc/systemd/system/display-manager.service.wants/fox-set-password.service"
 sudo ln -sf /etc/systemd/system/fox-set-password.service "$R/etc/systemd/system/sddm.service.wants/fox-set-password.service"
 sudo sh -n "$R/usr/local/sbin/fox-set-password.sh" && echo "the password script parses"
-sudo grep -c 'chpasswd' "$R/usr/local/sbin/fox-set-password.sh" | sed 's/^/chpasswd lines: /'
+sudo grep -c 'chpasswd' "$R/usr/local/sbin/fox-set-password.sh" | sed 's/^/chpasswd lines: /' || true
 ls -l "$R/etc/systemd/system/sddm.service.wants/"
 
 say "5. fetch the icon set and the FOX brand artwork"
@@ -520,7 +520,7 @@ sudo rm -f "$R/usr/share/applications/brave-mark.desktop"
 for f in usr/share/applications/com.brave.Browser.desktop usr/share/applications/brave-browser.desktop usr/share/applications/com.thisisgm.flea.desktop; do
   if [ -f "$R/$f" ]; then
     echo "--- kept as shipped: $f"
-    grep -E '^(Name|Icon|Exec)=' "$R/$f" | head -6
+    grep -E '^(Name|Icon|Exec)=' "$R/$f" | head -6 || true
   fi
 done
 
@@ -767,7 +767,7 @@ sudo rm -f "$R/etc/systemd/user/timers.target.wants/v7x-update-check.timer"
 echo "masked units:"
 ls -l "$R/etc/systemd/user/" | grep -E 'v7x-update-check' || true
 echo "timer enablement links left: $(ls "$R/etc/systemd/user/timers.target.wants/" 2>/dev/null | grep -c v7x-update-check || true)"
-grep -n 'enabled\|new_apps' "$R/etc/horusos/update.conf" | head -6
+grep -n 'enabled\|new_apps' "$R/etc/horusos/update.conf" | head -6 || true
 
 say "9d. no crash dialog on the desktop, and a probe that names what crashed"
 # Build 43 put a KDE crash notification on the desktop: a window headed "نظام الإبلاغ عن
@@ -963,7 +963,9 @@ LOCKTEST
 sudo sed -i "s|__PASS__|$NEWPASS|" "$R/usr/local/bin/fox-lock-test.sh"
 sudo chmod 0755 "$R/usr/local/bin/fox-lock-test.sh"
 sudo sh -n "$R/usr/local/bin/fox-lock-test.sh" && echo "the lock test parses"
-grep -c "__PASS__" "$R/usr/local/bin/fox-lock-test.sh" | sed 's/^/unsubstituted placeholders: /'
+# A zero here is the good case, and grep -c exits 1 on a zero count, which pipefail would
+# turn into a failed build. The || true is what makes counting nothing a success.
+grep -c "__PASS__" "$R/usr/local/bin/fox-lock-test.sh" | sed 's/^/unsubstituted placeholders: /' || true
 sudo tee "$R/etc/systemd/system/fox-lock-test.service" >/dev/null <<'LOCKUNIT'
 [Unit]
 Description=FOX OS lock screen test for the boot take
