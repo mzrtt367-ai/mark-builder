@@ -1,6 +1,7 @@
 #!/bin/bash
 # =============================================================================
 # FOX OS build-30: a splash that actually paints, and no Horus left in app content.
+# build-45+: the splash plays once and holds the lockup; the live user gets a known password.
 #
 # RULE THIS PATCH FOLLOWS (from the owner, verbatim intent):
 #   "remove every Horus or Mark logo and anything that belongs to Horus or Mark,
@@ -15,6 +16,9 @@
 set -euo pipefail
 : "${SRC_TAG:?}"; : "${DST_TAG:?}"; : "${GH_TOKEN:?}"; : "${GITHUB_REPOSITORY:?}"
 MODE="${MODE:-test}"; AUSER="${AUSER:-mizo}"; WORK="${WORK:-/mnt/foxbuild}"
+# The live user's password. Known to the owner, set at build time and again at every
+# boot, so a lock screen can never strand the machine. Change with NEWPASS=... at dispatch.
+NEWPASS="${NEWPASS:-mizo}"
 API="https://api.github.com/repos/$GITHUB_REPOSITORY"
 say() { printf '\n=== %s\n' "$*"; }
 
@@ -198,8 +202,56 @@ EOF
 sudo tee "$R/etc/xdg/kscreenlockerrc" >/dev/null <<EOF
 [Daemon]
 Autolock=false
+Timeout=0
 LockOnResume=false
 EOF
+cat "$R/etc/xdg/kscreenlockerrc"
+
+say "4b. a known password for the live user, so a lock screen cannot strand the machine"
+# The image ships mizo with a password nobody knows: autologin never asks for one, so
+# nothing in the boot path has ever needed it. A lock screen, an explicit lock keystroke
+# or a failed autologin would then be a dead machine. Set a known one, in the squashfs
+# and again at every boot in case the image creates the user at boot rather than shipping it.
+PW_HASH=$(openssl passwd -6 -salt foxosalt "$NEWPASS")
+test -n "$PW_HASH" || { echo "FATAL: openssl could not hash the password"; exit 1; }
+case "$PW_HASH" in
+  '$6$'*) echo "password hash: sha512-crypt, $(printf '%s' "$PW_HASH" | wc -c) characters" ;;
+  *) echo "FATAL: unexpected hash shape: $PW_HASH"; exit 1 ;;
+esac
+if sudo grep -q "^${AUSER}:" "$R/etc/shadow"; then
+  sudo sed -i "s|^${AUSER}:[^:]*:|${AUSER}:${PW_HASH}:|" "$R/etc/shadow"
+  sudo grep -c "^${AUSER}:[$]6[$]" "$R/etc/shadow" | sed 's/^/shadow entries rewritten: /'
+else
+  echo "no ${AUSER} entry in the squashed shadow; the boot unit will set it"
+fi
+sudo tee "$R/usr/local/sbin/fox-set-password.sh" >/dev/null <<EOF
+#!/bin/sh
+# Runs at every boot before the display manager. The hash is written with single quotes
+# because a systemd unit would otherwise expand the dollars in it.
+echo '${AUSER}:${PW_HASH}' | /usr/sbin/chpasswd -e || true
+EOF
+sudo chmod 0700 "$R/usr/local/sbin/fox-set-password.sh"
+sudo tee "$R/etc/systemd/system/fox-set-password.service" >/dev/null <<'UNIT'
+[Unit]
+Description=FOX OS: give the live user the password the owner knows
+After=systemd-user-sessions.service
+Before=display-manager.service sddm.service
+DefaultDependencies=no
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/fox-set-password.sh
+[Install]
+WantedBy=display-manager.service sddm.service
+UNIT
+# These two directories are also used further down for the splash hold; create them here
+# because this step runs first and a missing directory would abort the build.
+sudo mkdir -p "$R/etc/systemd/system/display-manager.service.wants" "$R/etc/systemd/system/sddm.service.wants"
+sudo ln -sf /etc/systemd/system/fox-set-password.service "$R/etc/systemd/system/display-manager.service.wants/fox-set-password.service"
+sudo ln -sf /etc/systemd/system/fox-set-password.service "$R/etc/systemd/system/sddm.service.wants/fox-set-password.service"
+sudo sh -n "$R/usr/local/sbin/fox-set-password.sh" && echo "the password script parses"
+sudo grep -c 'chpasswd' "$R/usr/local/sbin/fox-set-password.sh" | sed 's/^/chpasswd lines: /'
+ls -l "$R/etc/systemd/system/sddm.service.wants/"
 
 say "5. fetch the icon set and the FOX brand artwork"
 mkdir -p "$WORK/brand"
@@ -752,14 +804,19 @@ grep -q 'fox.capture=1' /proc/cmdline || exit 0
 U=mizo
 U_UID=$(id -u "$U" 2>/dev/null) || exit 0
 C=/dev/ttyS0
-for d in 60 120 240 300; do
+total=0
+for d in 60 60 120 180; do
   sleep "$d"
+  total=$((total + d))
   {
-    echo "FOXCRASH: === sample after ${d}s"
+    echo "FOXCRASH: === sample at ${total}s after the probe started"
     runuser -u "$U" -- env XDG_RUNTIME_DIR="/run/user/$U_UID" \
       systemctl --user list-units --state=failed --no-legend --no-pager 2>&1
     echo "FOXCRASH: --- coredumps"
     coredumpctl list --no-pager 2>/dev/null | tail -8
+    # list gives only the executable; info gives the command line and the unit, which is
+    # what names the process instead of leaving us to guess between the vendor's daemons.
+    coredumpctl info --no-pager 2>/dev/null | grep -E '^ *(PID|Executable|Command Line|Unit):' | head -24
   } >> "$C" 2>&1
 done
 PROBE
@@ -779,6 +836,151 @@ PROBEUNIT
 sudo mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
 sudo ln -sfn /etc/systemd/system/fox-crash-probe.service "$R/etc/systemd/system/multi-user.target.wants/fox-crash-probe.service"
 ls -l "$R/usr/local/bin/fox-crash-probe.sh" "$R/etc/systemd/system/fox-crash-probe.service" "$R/etc/systemd/system/multi-user.target.wants/fox-crash-probe.service"
+
+say "9e. a lock-screen test that only runs on a capture boot"
+# The owner wants to see the lock screen appear and open with the password. Nothing here
+# runs on a normal boot: no fox.capture=1, no serial port, no work. The unit locks the
+# session at 600 s after it comes up, holds 30 s, then types the password and presses
+# Return. Every step is written to the serial console with a timestamp so the take and the
+# log can be lined up. The typing tool is the open question: a stock Kubuntu live image
+# carries none of xdotool, ydotool or wtype, and xdotool could not reach a Wayland lock
+# screen anyway, so the script probes for all three, reports what it found, and types
+# through a uinput virtual keyboard written in python3, which needs no package at all.
+sudo tee "$R/usr/local/bin/fox-type.py" >/dev/null <<'PYTYPE'
+#!/usr/bin/env python3
+"""Type a string into whatever holds keyboard focus, through a virtual keyboard.
+
+Needed because the lock screen is Wayland-native: xdotool cannot reach it, and the image
+ships no typing tool. /dev/uinput is the kernel interface every compositor accepts, and
+python3 is already in the image, so this needs no package and no network.
+"""
+import fcntl, os, struct, sys, time
+
+EV_SYN, EV_KEY = 0, 1
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_DEV_CREATE = 0x5501
+ENTER = 28
+KEYS = {
+    'a': 30, 'b': 48, 'c': 46, 'd': 32, 'e': 18, 'f': 33, 'g': 34, 'h': 35, 'i': 23,
+    'j': 36, 'k': 37, 'l': 38, 'm': 50, 'n': 49, 'o': 24, 'p': 25, 'q': 16, 'r': 19,
+    's': 31, 't': 20, 'u': 22, 'v': 47, 'w': 17, 'x': 45, 'y': 21, 'z': 44,
+    '0': 11, '1': 2, '2': 3, '3': 4, '4': 5, '5': 6, '6': 7, '7': 8, '8': 9, '9': 10,
+    '.': 52, '-': 12, '_': 12,
+}
+
+
+def main():
+    text = sys.argv[1] if len(sys.argv) > 1 else ''
+    fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK)
+    fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+    for code in range(0, 256):
+        try:
+            fcntl.ioctl(fd, UI_SET_KEYBIT, code)
+        except OSError:
+            pass
+    # struct uinput_user_dev: name[80], input_id (bus, vendor, product, version),
+    # ff_effects_max, then absmax/absmin/absfuzz/absflat, 64 ints each.
+    dev = struct.pack('80sHHHHI', b'fox-lock-test', 0x03, 0x1, 0x1, 0x1, 0)
+    dev += b'\0' * (64 * 4 * 4)
+    os.write(fd, dev)
+    fcntl.ioctl(fd, UI_DEV_CREATE)
+    time.sleep(2.0)  # let the compositor pick the new keyboard up
+
+    def emit(kind, code, value):
+        os.write(fd, struct.pack('llHHi', 0, 0, kind, code, value))
+
+    typed = 0
+    for ch in text:
+        code = KEYS.get(ch.lower())
+        if code is None:
+            continue
+        emit(EV_KEY, code, 1)
+        emit(EV_SYN, 0, 0)
+        time.sleep(0.03)
+        emit(EV_KEY, code, 0)
+        emit(EV_SYN, 0, 0)
+        time.sleep(0.08)
+        typed += 1
+    emit(EV_KEY, ENTER, 1)
+    emit(EV_SYN, 0, 0)
+    time.sleep(0.05)
+    emit(EV_KEY, ENTER, 0)
+    emit(EV_SYN, 0, 0)
+    time.sleep(0.3)
+    print('typed %d characters and Return' % typed, flush=True)
+
+
+if __name__ == '__main__':
+    main()
+PYTYPE
+sudo chmod 0755 "$R/usr/local/bin/fox-type.py"
+sudo tee "$R/usr/local/bin/fox-lock-test.sh" >/dev/null <<'LOCKTEST'
+#!/bin/sh
+# FOX OS: on a capture boot only, show that the lock screen appears and opens with the
+# password. A normal boot never reaches past the two guards below.
+grep -q 'fox.capture=1' /proc/cmdline || exit 0
+[ -c /dev/ttyS0 ] || exit 0
+U=mizo
+PASS='__PASS__'
+U_UID=$(id -u "$U" 2>/dev/null) || exit 0
+C=/dev/ttyS0
+say() { echo "FOXLOCK: $(date -u +%H:%M:%S) $*" >> "$C"; }
+say "start; waiting for the session"
+for t in xdotool ydotool wtype; do
+  if command -v "$t" >/dev/null 2>&1; then say "typing tool present: $t"; else say "typing tool absent: $t"; fi
+done
+if [ ! -e /dev/uinput ]; then
+  say "uinput missing, trying modprobe"
+  modprobe uinput >>"$C" 2>&1 || say "modprobe uinput failed"
+fi
+say "uinput: $([ -e /dev/uinput ] && echo present || echo missing)"
+SID=""
+n=0
+while [ "$n" -lt 120 ]; do
+  SID=$(loginctl list-sessions --no-legend 2>/dev/null | awk -v u="$U" '$3 == u {print $1; exit}')
+  [ -n "$SID" ] && break
+  sleep 5
+  n=$((n + 1))
+done
+say "session: ${SID:-none} after $((n * 5))s"
+[ -n "$SID" ] || { say "no session, giving up"; exit 0; }
+say "holding 600s before the lock"
+sleep 600
+say "locking now"
+loginctl lock-sessions >>"$C" 2>&1 || say "loginctl lock-sessions failed"
+runuser -u "$U" -- env XDG_RUNTIME_DIR="/run/user/$U_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$U_UID/bus"   dbus-send --session --type=method_call --dest=org.freedesktop.ScreenSaver /ScreenSaver   org.freedesktop.ScreenSaver.Lock >>"$C" 2>&1 || say "dbus lock call failed"
+say "lock requested, holding 30s"
+sleep 30
+if [ -e /dev/uinput ]; then
+  say "typing the password"
+  python3 /usr/local/bin/fox-type.py "$PASS" >>"$C" 2>&1 || say "typing failed"
+else
+  say "no uinput: cannot type, the take will only show the lock screen appearing"
+fi
+say "done"
+LOCKTEST
+sudo sed -i "s|__PASS__|$NEWPASS|" "$R/usr/local/bin/fox-lock-test.sh"
+sudo chmod 0755 "$R/usr/local/bin/fox-lock-test.sh"
+sudo sh -n "$R/usr/local/bin/fox-lock-test.sh" && echo "the lock test parses"
+grep -c "__PASS__" "$R/usr/local/bin/fox-lock-test.sh" | sed 's/^/unsubstituted placeholders: /'
+sudo tee "$R/etc/systemd/system/fox-lock-test.service" >/dev/null <<'LOCKUNIT'
+[Unit]
+Description=FOX OS lock screen test for the boot take
+ConditionKernelCommandLine=fox.capture=1
+ConditionPathExists=/dev/ttyS0
+After=display-manager.service
+[Service]
+Type=simple
+ExecStart=-/usr/local/bin/fox-lock-test.sh
+TimeoutStartSec=0
+Nice=10
+[Install]
+WantedBy=multi-user.target
+LOCKUNIT
+sudo mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
+sudo ln -sfn /etc/systemd/system/fox-lock-test.service "$R/etc/systemd/system/multi-user.target.wants/fox-lock-test.service"
+ls -l "$R/usr/local/bin/fox-type.py" "$R/usr/local/bin/fox-lock-test.sh" "$R/etc/systemd/system/multi-user.target.wants/fox-lock-test.service"
 
 say "10. the kernel command line ($MODE)"
 # Two things decide whether plymouth shows anything at all:
