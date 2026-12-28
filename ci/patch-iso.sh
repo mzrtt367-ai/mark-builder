@@ -636,6 +636,7 @@ for i, line in enumerate(lines):
     if not line.strip().startswith('linux'):
         continue
     line = line.replace(' plymouth.ignore-serial-consoles', '')
+    line = line.replace(' plymouth.debug', '')
     if mode == 'test':
         for extra in ('fox.capture=1', 'console=ttyS0,115200', 'console=tty0', 'consoleblank=0'):
             if extra not in line:
@@ -727,7 +728,25 @@ sudo cp "$THEME/mark.script" "$WORK/mark.script.new"
 ls -l "$WORK/mark.script.new"
 mkdir -p "$WORK/initrd"
 cd "$WORK/initrd"
-sudo cpio -idm --quiet < "$WORK/tree/casper/initrd"
+# The source initramfs may be compressed (Ubuntu's mkinitramfs writes zstd), and
+# plain cpio cannot read that: it would unpack nothing, the theme copy below would
+# land in a directory that does not exist, and the rebuild would silently carry the
+# old initramfs forward. Detect the container and decompress first.
+sudo apt-get install -y -qq zstd lz4 >/dev/null 2>&1 || true
+SRC_INITRD="$WORK/tree/casper/initrd"
+SMAGIC=$(head -c 4 "$SRC_INITRD" | od -An -tx1 | tr -d ' \n')
+echo "source initramfs magic: $SMAGIC"
+case "$SMAGIC" in
+  28b52ffd*) DEC="zstd -dc";;
+  1f8b*)     DEC="gzip -dc";;
+  fd377a58*) DEC="xz -dc";;
+  04224d18*) DEC="lz4 -dc";;
+  30373037*) DEC="cat";;
+  *)         DEC="cat";;
+esac
+echo "unpacking the source initramfs with: $DEC"
+$DEC "$SRC_INITRD" | sudo cpio -idm --quiet
+test -d usr/share/plymouth/themes/mark || { echo "FATAL: the source initramfs did not unpack (no theme directory)"; exit 1; }
 sudo cp "$WORK/mark.script.new" usr/share/plymouth/themes/mark/mark.script
 sudo find usr/share/plymouth/themes/mark -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
 echo "frames kept in the initramfs: $(ls usr/share/plymouth/themes/mark/f*.png 2>/dev/null | wc -l)"
@@ -736,6 +755,9 @@ cd "$WORK"
 ls -l casper-initrd
 head -c 6 casper-initrd; echo " <- cpio magic (expect 070701)"
 [ "$(head -c 6 casper-initrd)" = "070701" ] || { echo "FATAL: the rebuilt initramfs is not a cpio archive"; exit 1; }
+# write it into the tree as well: whichever path the repack reads, it reads the rebuild
+sudo cp "$WORK/casper-initrd" "$WORK/tree/casper/initrd"
+ls -l "$WORK/tree/casper/initrd"
 # the unpacked initramfs is root-owned: cpio extracted it as root
 sudo rm -rf "$WORK/initrd"
 
@@ -785,12 +807,24 @@ fi
 
 say "rebuild the ISO"
 xorriso -indev mark-os.iso -outdev mark-os-new.iso \
+  -overwrite on \
   -map tree/casper/filesystem.squashfs /casper/filesystem.squashfs \
   -map tree/casper/filesystem.size /casper/filesystem.size \
-  -map "$WORK/casper-initrd" /casper/initrd \
+  -map tree/casper/initrd /casper/initrd \
   -map tree/boot/grub/grub.cfg /boot/grub/grub.cfg \
   -boot_image any replay -commit 2>&1 | tail -18
 ls -l mark-os-new.iso; md5sum mark-os-new.iso
+say "check that the finished ISO carries the rebuilt initramfs"
+# The assert above ran on the file we built, not on the file the ISO ships. Builds 29
+# to 32 shipped the inherited initramfs while that assert passed, so the splash could
+# not change. Read the ISO back and check the copy that will actually boot.
+rm -rf "$WORK/check-initrd"
+xorriso -osirrox on -indev mark-os-new.iso -extract /casper/initrd "$WORK/check-initrd" 2>&1 | tail -3
+ls -l "$WORK/check-initrd"
+md5sum "$WORK/casper-initrd" "$WORK/check-initrd"
+[ "$(head -c 6 "$WORK/check-initrd")" = "070701" ] || { echo "FATAL: the ISO carries an initramfs that is not our rebuild (magic is not 070701)"; exit 1; }
+grep -a -q 'word_sprite' "$WORK/check-initrd" || { echo "FATAL: the ISO initramfs does not contain the new theme script"; exit 1; }
+echo "the ISO initramfs is the rebuild and contains the new theme script"
 say "boot records of the new ISO"
 xorriso -indev mark-os-new.iso -report_el_torito plain 2>&1 | head -12
 
