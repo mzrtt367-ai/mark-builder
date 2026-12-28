@@ -48,7 +48,8 @@ trap publish_failure_tail EXIT
 
 # where the icon set and the FOX brand artwork are published (public release asset)
 BRAND_TAG="${BRAND_TAG:-foxos-1.0-build-28}"
-BRAND_ZIP_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$BRAND_TAG/fox-icons-v2.zip"
+BRAND_ZIP_V3="https://github.com/$GITHUB_REPOSITORY/releases/download/$BRAND_TAG/fox-icons-v3.zip"
+BRAND_ZIP_V2="https://github.com/$GITHUB_REPOSITORY/releases/download/$BRAND_TAG/fox-icons-v2.zip"
 
 say "disk"
 df -h / /mnt 2>/dev/null | sed -n '1,4p'
@@ -197,8 +198,16 @@ EOF
 
 say "5. fetch the icon set and the FOX brand artwork"
 mkdir -p "$WORK/brand"
-if curl -sSL --fail -o "$WORK/brand.zip" "$BRAND_ZIP_URL"; then
-  echo "got $BRAND_ZIP_URL ($(stat -c%s "$WORK/brand.zip") bytes)"
+GOTZIP=""
+for url in "$BRAND_ZIP_V3" "$BRAND_ZIP_V2"; do
+  if curl -sSL --fail -o "$WORK/brand.zip" "$url"; then
+    GOTZIP="$url"
+    echo "got $url ($(stat -c%s "$WORK/brand.zip") bytes)"
+    break
+  fi
+  echo "not published: $url"
+done
+if [ -n "$GOTZIP" ]; then
   python3 - "$WORK/brand.zip" "$WORK/brand" <<'PY4'
 import sys, zipfile, os
 z = zipfile.ZipFile(sys.argv[1]); out = sys.argv[2]
@@ -207,7 +216,7 @@ for root, dirs, files in os.walk(out):
     print(os.path.relpath(root, out), len(files))
 PY4
 else
-  echo "WARNING: the icon zip is not published at $BRAND_ZIP_URL - continuing without new icons"
+  echo "WARNING: no icon zip is published on $BRAND_TAG - continuing without new icons"
 fi
 BRAND="$WORK/brand"
 
@@ -237,6 +246,9 @@ ICON = {
     'org.v7x.isomanager.desktop': 'isomanager',
     'org.v7x.run.desktop': 'run',
     'org.v7x.horusos-log.desktop': 'logtool',
+    'horusos-install.desktop': 'install',
+    'org.v7x.extract.desktop': 'extract',
+    'org.v7x.screenshot.desktop': 'snip',
     'org.kde.dolphin.desktop': 'files',
     'org.v7x.mypc.desktop': 'files',
 }
@@ -258,7 +270,8 @@ print('icon files installed:', made)
 changed = []
 for name, key in ICON.items():
     for base in ('usr/share/applications', 'home/mizo/.local/share/applications',
-                 'etc/skel/.local/share/applications'):
+                 'etc/skel/.local/share/applications',
+                 'home/mizo/Desktop', 'etc/skel/Desktop'):
         p = os.path.join(root, base, name)
         if not os.path.isfile(p):
             continue
@@ -308,6 +321,7 @@ REF = [
 dirs = ['usr/share/plasma', 'usr/share/v7x-store', 'usr/share/v7x-update',
         'usr/share/v7x-welcome', 'usr/lib/horusos', 'usr/share/horusos',
         'usr/share/applications', 'home/mizo/.config', 'etc/skel/.config',
+        'home/mizo/Desktop', 'etc/skel/Desktop',
         'home/mizo/.local/share/plasma', 'etc/xdg']
 exts = ('.desktop', '.json', '.qml', '.js', '.py', '.sh', '.conf', '.xml', '.txt', '.ini', '.service')
 n = 0
@@ -332,6 +346,64 @@ for d in dirs:
                 n += 1
 print('files with icon references rewritten:', n)
 PY8
+
+say "6c. delete the old Horus and Mark app artwork that nothing points at any more"
+sudo python3 - "$R" <<'PY9'
+import os, sys
+root = sys.argv[1]
+OLDS = ['mark', 'markguard', 'markstore', 'mark-shell', 'mark-store', 'mark-care',
+        'mark-eye', 'mark-file', 'mark-pc', 'mark-settings', 'mark-spark', 'mark-update',
+        'mark-welcome', 'horusos', 'horus-my-pc', 'start-here-horusos',
+        'org.v7x.eye', 'org.v7x.isomanager', 'org.v7x.monitor', 'org.v7x.run',
+        'org.v7x.store', 'org.v7x.welcome', 'org.v7x.welcome.learn',
+        'org.v7x.horus-welcome', 'org.v7x.horusos-restore', 'org.v7x.horus-care',
+        'horusos-user-trash', 'horusos-user-trash-full']
+scan = ['usr/share/applications', 'home/mizo/.local/share/applications',
+        'etc/skel/.local/share/applications', 'home/mizo/Desktop', 'etc/skel/Desktop',
+        'usr/share/plasma', 'usr/share/v7x-store', 'usr/share/v7x-update',
+        'usr/share/v7x-welcome', 'usr/share/horusos', 'usr/lib/horusos',
+        'home/mizo/.config', 'etc/skel/.config', 'etc/xdg', 'usr/share/sddm/themes']
+exts = ('.desktop', '.qml', '.js', '.json', '.py', '.sh', '.conf', '.txt', '.ini', '.theme', '.xml')
+refs = {}
+for d in scan:
+    base = os.path.join(root, d)
+    if not os.path.isdir(base):
+        continue
+    for dirpath, dirnames, filenames in os.walk(base):
+        for fn in filenames:
+            if not fn.endswith(exts):
+                continue
+            f = os.path.join(dirpath, fn)
+            try:
+                if os.path.getsize(f) > 2_000_000:
+                    continue
+                txt = open(f, 'rb').read().decode('utf-8', 'replace')
+            except Exception:
+                continue
+            for stem in OLDS:
+                if stem in txt:
+                    refs.setdefault(stem, []).append(os.path.relpath(f, root))
+deleted, kept = [], []
+for d in sorted(os.listdir(os.path.join(root, 'usr/share/icons/hicolor'))):
+    apps = os.path.join(root, 'usr/share/icons/hicolor', d, 'apps')
+    if not os.path.isdir(apps):
+        continue
+    for fn in os.listdir(apps):
+        stem = fn.rsplit('.', 1)[0]
+        if stem not in OLDS:
+            continue
+        if stem in refs:
+            kept.append((f'{d}/{fn}', refs[stem][0]))
+            continue
+        os.remove(os.path.join(apps, fn))
+        deleted.append(f'{d}/{fn}')
+print('old artwork deleted:', len(deleted))
+for x in deleted:
+    print('   -', x)
+print('old artwork kept because something still names it:', len(kept))
+for x, why in kept:
+    print('   =', x, '<-', why)
+PY9
 
 say "7. remove every Horus and Mark asset, put a FOX asset where one is needed"
 if [ -f "$BRAND/brand/manifest.tsv" ]; then
