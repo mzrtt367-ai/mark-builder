@@ -655,6 +655,90 @@ for i, line in enumerate(lines):
 p.write_text('\n'.join(lines))
 PY
 
+say "11. the boot splash: a theme that paints, in the image and in the initramfs"
+# The theme in build 29 painted its background colour and nothing else: mark.script
+# called Image() and Scale() inside the refresh callback, once per frame, so plymouth
+# never finished a frame. The sibling v7x theme in the same image documents the rule
+# against exactly that. The theme below loads one image at load time and only moves
+# the sprite afterwards, which is the cheapest thing plymouth's script engine can do.
+sudo apt-get install -y -qq cpio >/dev/null 2>&1 || true
+command -v cpio >/dev/null || { echo "FATAL: cpio is not available, cannot rebuild the initramfs"; exit 1; }
+THEME="$R/usr/share/plymouth/themes/mark"
+test -f "$THEME/f144.png" || { echo "FATAL: the splash lockup $THEME/f144.png is missing"; exit 1; }
+sudo tee "$THEME/mark.script" >/dev/null <<'SPLASH'
+# FOX OS boot splash.
+# Images are loaded by plain name, the way the working v7x theme in this image does
+# it: plymouth resolves a bare name against ImageDir in mark.plymouth, and an
+# absolute path is not resolved the same way. Nothing here loads or scales an image
+# after the theme is loaded.
+# The words are drawn with plymouth's own text engine as well, so the splash is
+# branded even if the PNG never loads: with the image the words sit under it as a
+# caption, without it they sit in the middle of the screen. Which one happened is
+# visible in the take.
+Window.SetBackgroundTopColor(0.02, 0.02, 0.05);
+Window.SetBackgroundBottomColor(0.04, 0.05, 0.11);
+
+logo = Image("f144.png");
+words = Image.Text("FOX OS", 1.0, 0.42, 0.17);
+caption = Image.Text("FOX OS", 0.62, 0.64, 0.72);
+
+logo_sprite = Sprite();
+if (logo) { logo_sprite.SetImage(logo); }
+word_sprite = Sprite(caption);
+placed = 0;
+
+fun centre () {
+  sw = Window.GetWidth();
+  sh = Window.GetHeight();
+  if (sw < 100) { sw = 1280; }
+  if (sh < 100) { sh = 720; }
+  lw = 1280; lh = 720;
+  if (logo) { lw = logo.GetWidth(); lh = logo.GetHeight(); }
+  logo_sprite.SetX((sw - lw) / 2);
+  logo_sprite.SetY((sh - lh) / 2);
+  if (logo) {
+    word_sprite.SetImage(caption);
+    ww = caption.GetWidth();
+    wh = caption.GetHeight();
+    word_sprite.SetX((sw - ww) / 2);
+    word_sprite.SetY(sh - wh - 48);
+  } else {
+    word_sprite.SetImage(words);
+    ww = words.GetWidth();
+    wh = words.GetHeight();
+    word_sprite.SetX((sw - ww) / 2);
+    word_sprite.SetY((sh - wh) / 2);
+  }
+  placed = 1;
+}
+
+fun refresh_callback () {
+  if (placed == 0) { centre(); }
+}
+Plymouth.SetRefreshFunction(refresh_callback);
+SPLASH
+sudo find "$THEME" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
+echo "frames kept in the image: $(ls "$THEME"/f*.png | wc -l)"
+grep -c . "$THEME/mark.script"
+
+say "11b. the splash that actually runs is the copy inside the initramfs"
+# keep a copy outside the tree: the next steps change directory, and THEME is relative
+sudo cp "$THEME/mark.script" "$WORK/mark.script.new"
+ls -l "$WORK/mark.script.new"
+mkdir -p "$WORK/initrd"
+cd "$WORK/initrd"
+sudo cpio -idm --quiet < "$WORK/tree/casper/initrd"
+sudo cp "$WORK/mark.script.new" usr/share/plymouth/themes/mark/mark.script
+sudo find usr/share/plymouth/themes/mark -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
+echo "frames kept in the initramfs: $(ls usr/share/plymouth/themes/mark/f*.png 2>/dev/null | wc -l)"
+sudo sh -c 'find . | cpio -o -H newc --quiet' > "$WORK/casper-initrd"
+cd "$WORK"
+ls -l casper-initrd
+head -c 6 casper-initrd; echo " <- cpio magic (expect 070701)"
+[ "$(head -c 6 casper-initrd)" = "070701" ] || { echo "FATAL: the rebuilt initramfs is not a cpio archive"; exit 1; }
+# the unpacked initramfs is root-owned: cpio extracted it as root
+sudo rm -rf "$WORK/initrd"
+
 say "10c. plymouth's own account goes to the serial console"
 # plymouthd writes its messages to the journal and to the console it owns, not to the
 # serial port, so the take's serial.log never sees them. This one-shot unit copies
