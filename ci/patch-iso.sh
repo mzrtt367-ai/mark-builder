@@ -1164,6 +1164,10 @@ sudo tee "$R/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf" >/de
 [Service]
 ExecStart=
 ExecStart=/usr/sbin/plymouthd --mode=boot --pid-file=/run/plymouth/pid --attach-to-session --debug --debug-file=/run/plymouth.log
+# --debug writes to the debug file and to stderr, and stderr is the console, which is why the
+# boot scrolled plymouth's own log across the screen before the splash drew. The file still
+# gets everything and that file is what the take downloads, so silence the console only.
+StandardError=null
 UNIT
 # ---------------------------------------------------------------------------------------
 # A second way onto the screen that cannot fail the way plymouth can: a pre-rendered raw
@@ -1389,6 +1393,10 @@ sudo tee "$IR/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf" >/d
 [Service]
 ExecStart=
 ExecStart=/usr/sbin/plymouthd --mode=boot --pid-file=/run/plymouth/pid --attach-to-session --debug --debug-file=/run/plymouth.log
+# --debug writes to the debug file and to stderr, and stderr is the console, which is why the
+# boot scrolled plymouth's own log across the screen before the splash drew. The file still
+# gets everything and that file is what the take downloads, so silence the console only.
+StandardError=null
 UNIT
 ls -l "$IR/etc/systemd/system/plymouth-start.service.d/"
 cat "$IR/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf"
@@ -1561,6 +1569,10 @@ sudo tee "$R/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf" >/de
 [Service]
 ExecStart=
 ExecStart=/usr/sbin/plymouthd --mode=boot --pid-file=/run/plymouth/pid --attach-to-session --debug --debug-file=/run/plymouth.log
+# --debug writes to the debug file and to stderr, and stderr is the console, which is why the
+# boot scrolled plymouth's own log across the screen before the splash drew. The file still
+# gets everything and that file is what the take downloads, so silence the console only.
+StandardError=null
 UNIT
 cat "$R/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf"
 
