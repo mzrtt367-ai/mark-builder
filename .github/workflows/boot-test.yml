@@ -294,7 +294,22 @@ jobs:
             -Vga $env:VGA `
             -CapturePort $recv.CapturePort -ReceiveDir $recv.ReceiveDir `
             -KeepUnchanged:([int]$env:FRAME_DELAY_MS -gt 0)
-          if ($LASTEXITCODE -ne 0) { throw "the capture stopped early (exit $LASTEXITCODE); see boot-test.log above for the reason and the free space" }
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "the capture stopped early (exit $LASTEXITCODE); see boot-test.log above for the reason and the free space" }
+          # A clean exit code is not enough on its own. Calling a .ps1 from this same
+          # session leaves $LASTEXITCODE empty, so a capture that ended early could
+          # still look fine. Count what was actually kept and fail loudly if it is short,
+          # so the encode and the publish can never run on a partial take.
+          $delay = [int]$env:FRAME_DELAY_MS
+          if ($delay -gt 0) {
+            $expected = [int][math]::Floor(([int]$env:CAPTURE_MINUTES * 60 * 1000) / $delay)
+          } else {
+            $expected = [int][math]::Floor(([int]$env:CAPTURE_MINUTES * 60) / [math]::Max(1, [int]$env:FRAME_SECONDS))
+          }
+          $kept = 0
+          $framesDir = Join-Path $env:RUNNER_TEMP 'frames'
+          if (Test-Path $framesDir) { $kept = @(Get-ChildItem $framesDir -Filter 'frame_*').Count }
+          "frames kept: $kept of $expected expected"
+          if ($kept -lt $expected) { throw "the capture is short: $kept frames kept of $expected expected for $($env:CAPTURE_MINUTES) minutes at $($env:FRAME_DELAY_MS) ms; see boot-test.log above for the reason and the free space" }
 
       - name: Drop the ISO now that the capture is done
         if: always()
