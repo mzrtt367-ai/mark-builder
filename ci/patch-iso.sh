@@ -1029,6 +1029,74 @@ sudo install -m 0644 "$WORK/boot-fb.raw" "$R/usr/share/fox/boot-fb.raw"
 ls -l "$R/usr/share/fox/boot-fb.raw"
 
 
+say "11c. the boot sound: his own audio track, played once as the splash is up"
+# The clip carries an aac track, 48 kHz stereo, exactly as long as the animation. We take it from
+# the same file the frames come from, at build time, as a plain wav. Nothing in this step can fail
+# the build: no audio in the source, no card on the machine and no player in the image all end the
+# same way, with a silent boot and no message on screen.
+if ffmpeg -v error -i "$ANIM" -map 0:a:0 -ac 2 -ar 48000 -c:a pcm_s16le -y "$WORK/fox-boot.wav" 2>/dev/null && [ -s "$WORK/fox-boot.wav" ]; then
+  sudo mkdir -p "$R/usr/share/fox"
+  sudo install -m 0644 "$WORK/fox-boot.wav" "$R/usr/share/fox/fox-boot.wav"
+  ls -l "$R/usr/share/fox/fox-boot.wav"
+  echo "boot sound: installed from the animation's own audio track"
+else
+  sudo rm -f "$R/usr/share/fox/fox-boot.wav"
+  echo "boot sound: the animation source has no audio track, the splash stays silent"
+fi
+sudo tee "$R/usr/local/bin/fox-boot-sound.sh" >/dev/null <<'SND'
+#!/bin/sh
+# FOX OS boot sound: play the splash audio once, and never be the reason a boot looks wrong.
+# Silent when there is no file, no player or no sound card, and it gives the card a few seconds
+# to appear before it gives up.
+WAV=/usr/share/fox/fox-boot.wav
+[ -s "$WAV" ] || exit 0
+[ -x /usr/bin/aplay ] || exit 0
+# every attempt is bounded: a device that accepts the file and then blocks must not hang the unit
+
+i=0
+while [ "$i" -lt 20 ]; do
+  set -- /dev/snd/pcmC*D0p
+  [ -e "$1" ] && break
+  sleep 0.3
+  i=$((i+1))
+done
+for dev in /dev/snd/pcmC*D0p; do
+  [ -e "$dev" ] || continue
+  node=${dev##*/pcmC}
+  card=${node%%D*}
+  pcm=${node#*D}
+  pcm=${pcm%p}
+  /usr/bin/timeout 12 /usr/bin/aplay -q -D "plughw:$card,$pcm" "$WAV" >/dev/null 2>&1 && exit 0
+done
+# last resort: ALSA's default, which on this image is PipeWire once a session is up
+/usr/bin/timeout 12 /usr/bin/aplay -q -D default "$WAV" >/dev/null 2>&1
+exit 0
+SND
+sudo chmod 0755 "$R/usr/local/bin/fox-boot-sound.sh"
+sudo tee "$R/etc/systemd/system/fox-boot-sound.service" >/dev/null <<'SNDUNIT'
+[Unit]
+Description=FOX OS boot sound
+# the splash is already up by now, it starts in the initramfs; this only asks for the sound card
+Wants=sound.target
+After=sound.target plymouth-start.service
+ConditionPathExists=/usr/share/fox/fox-boot.wav
+
+[Service]
+# simple, not oneshot: systemd counts the unit started the moment the script runs, so a six second
+# clip can never hold up multi-user.target, and the script itself decides whether anything plays
+Type=simple
+ExecStart=-/usr/local/bin/fox-boot-sound.sh
+TimeoutStartSec=0
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
+SNDUNIT
+sudo mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
+sudo ln -sfn /etc/systemd/system/fox-boot-sound.service "$R/etc/systemd/system/multi-user.target.wants/fox-boot-sound.service"
+ls -l "$R/etc/systemd/system/multi-user.target.wants/fox-boot-sound.service"
+ls -l "$R/usr/local/bin/fox-boot-sound.sh" "$R/etc/systemd/system/fox-boot-sound.service"
+
 say "11b. the splash that actually runs is the copy inside the initramfs"
 # keep a copy outside the tree: the next steps change directory, and THEME is relative
 sudo cp "$THEME/mark.script" "$WORK/mark.script.new"
