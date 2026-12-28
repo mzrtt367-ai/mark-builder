@@ -684,26 +684,39 @@ import sys, pathlib
 mode = sys.argv[1]
 p = pathlib.Path('tree/boot/grub/grub.cfg')
 lines = p.read_text().split('\n')
+
+# The kernel parses the parameters it knows wherever they appear, but everything after the
+# bare "---" is handed to init, and the casper entries carried the kernel parameters there.
+# That is why "quiet" never quietened anything, and why console=tty0 - added so /dev/console
+# would be the screen - was never a kernel console: /dev/console stayed on the serial port,
+# and plymouth drops the show-splash request when its console is the serial port. So: kernel
+# parameters first, then the separator, then the arguments that belong to init.
+KERNEL_ORDER = ['quiet', 'splash', 'loglevel=0', 'systemd.show_status=false',
+                'rd.udev.log_level=3', 'vt.global_cursor_default=0', 'video=1280x720',
+                'consoleblank=0', 'console=ttyS0,115200', 'console=tty0']
+INIT_ONLY = ['fox.tour=1', 'fox.capture=1']
+
 for i, line in enumerate(lines):
     if not line.strip().startswith('linux'):
         continue
-    line = line.replace(' plymouth.ignore-serial-consoles', '')
-    line = line.replace(' plymouth.debug', '')
+    head, sep, tail = line.partition(' --- ')
+    if not sep:
+        head, sep, tail = line, ' --- ', ''
+    tokens = head.split()
+    init_tokens = tail.split()
+    keep = [t for t in tokens[2:] if not any(t == k or t.startswith(k.split('=')[0] + '=')
+                                             for k in KERNEL_ORDER + INIT_ONLY + ['plymouth.debug'])]
+    init_only = [t for t in tokens[1:] + init_tokens if t in INIT_ONLY]
+    kernel = list(KERNEL_ORDER)
     if mode == 'test':
-        for extra in ('fox.capture=1', 'console=ttyS0,115200', 'console=tty0', 'consoleblank=0'):
-            if extra not in line:
-                line = line.rstrip() + ' ' + extra
+        kernel.append('plymouth.debug=file:/run/plymouth.log')
+        init_only = ['fox.tour=1', 'fox.capture=1']
     else:
-        for junk in (' console=ttyS0,115200', ' console=tty0', ' fox.tour=1',
-                     ' fox.capture=1', ' plymouth.debug', ' plymouth.ignore-serial-consoles'):
-            line = line.replace(junk, '')
-        if 'consoleblank=0' not in line:
-            line = line.rstrip() + ' consoleblank=0'
-    for need in ('quiet', 'splash'):
-        if need not in line:
-            line = line.rstrip() + ' ' + need
-    lines[i] = line
-    print('default entry:', line.strip()[:420])
+        kernel = [k for k in kernel if not k.startswith('console=ttyS0')]
+        init_only = []
+    newline = 'linux /casper/vmlinuz ' + ' '.join(keep + kernel) + ' --- ' + ' '.join(init_only)
+    print('kernel line:', newline.strip()[:420])
+    lines[i] = newline.rstrip()
     break
 p.write_text('\n'.join(lines))
 PY
@@ -771,7 +784,15 @@ fun refresh_callback () {
 Plymouth.SetRefreshFunction(refresh_callback);
 centre();
 SPLASH
+# the initramfs has its own plymouth-start.service, so the drop-in has to exist there as well
+sudo mkdir -p "$R/etc/systemd/system/plymouth-start.service.d"
+sudo tee "$R/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf" >/dev/null <<'UNIT'
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/plymouthd --mode=boot --pid-file=/run/plymouth/pid --attach-to-session --debug --debug-file=/run/plymouth.log
+UNIT
 sudo find "$THEME" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
+
 echo "frames kept in the image: $(ls "$THEME"/f*.png | wc -l)"
 grep -c . "$THEME/mark.script"
 
@@ -801,6 +822,10 @@ echo "unpacking the source initramfs with: $DEC"
 $DEC "$SRC_INITRD" | sudo cpio -idm --quiet
 test -d usr/share/plymouth/themes/mark || { echo "FATAL: the source initramfs did not unpack (no theme directory)"; exit 1; }
 sudo cp "$WORK/mark.script.new" usr/share/plymouth/themes/mark/mark.script
+mkdir -p etc/systemd/system/plymouth-start.service.d
+sudo cp "$R/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf" etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf
+ls -l etc/systemd/system/plymouth-start.service.d/ || true
+
 sudo find usr/share/plymouth/themes/mark -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
 echo "frames kept in the initramfs: $(ls usr/share/plymouth/themes/mark/f*.png 2>/dev/null | wc -l)"
 sudo sh -c 'find . | cpio -o -H newc --quiet' > "$WORK/casper-initrd"
