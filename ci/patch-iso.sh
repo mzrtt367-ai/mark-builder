@@ -622,10 +622,13 @@ echo "frames kept in the image: $(ls "$THEME"/f*.png | wc -l)"
 grep -c . "$THEME/mark.script"
 
 say "11b. the splash that actually runs is the copy inside the initramfs"
+# keep a copy outside the tree: the next steps change directory, and THEME is relative
+sudo cp "$THEME/mark.script" "$WORK/mark.script.new"
+ls -l "$WORK/mark.script.new"
 mkdir -p "$WORK/initrd"
 cd "$WORK/initrd"
 sudo cpio -idm --quiet < "$WORK/tree/casper/initrd"
-sudo cp "$THEME/mark.script" usr/share/plymouth/themes/mark/mark.script
+sudo cp "$WORK/mark.script.new" usr/share/plymouth/themes/mark/mark.script
 sudo find usr/share/plymouth/themes/mark -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
 echo "frames kept in the initramfs: $(ls usr/share/plymouth/themes/mark/f*.png 2>/dev/null | wc -l)"
 sudo sh -c 'find . | cpio -o -H newc --quiet' > "$WORK/casper-initrd"
