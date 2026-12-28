@@ -785,8 +785,7 @@ command -v cpio >/dev/null || { echo "FATAL: cpio is not available, cannot rebui
 THEME="$R/usr/share/plymouth/themes/mark"
 test -f "$THEME/f144.png" || { echo "FATAL: the splash lockup $THEME/f144.png is missing"; exit 1; }
 
-# The owner's own animation, frame for frame. 144 frames at 24 fps is 6.0 s; we keep 42 of
-# them (7 fps) at 960x540. That is 42 x 960 x 540 x 4 = 87 MB decoded, inside the 100 MB
+# The owner's own animation, frame for frame. That is 42 x 960 x 540 x 4 = 87 MB decoded, inside the 100 MB
 # budget, and 7 fps is enough for a clip that is mostly slow line work. The frames are
 # scaled once here, by ffmpeg, so plymouth never scales anything at run time.
 command -v ffmpeg >/dev/null || sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1 || true
@@ -795,44 +794,56 @@ ANIM="$GITHUB_WORKSPACE/ci/fox-boot-animation.mp4"
 [ -s "$ANIM" ] || { echo "FATAL: the animation source $ANIM is missing from the repository"; exit 1; }
 echo "animation source: $(ls -l "$ANIM" | awk '{print $5}') bytes"
 sudo rm -f "$THEME"/anim-*.png
-sudo ffmpeg -v error -i "$ANIM" -vf "fps=5.3,scale=1280:720" -start_number 0 "$THEME/anim-%03d.png" -y
+sudo ffmpeg -v error -i "$ANIM" -vf "fps=16,scale=1280:720" -start_number 0 "$THEME/anim-%03d.png" -y
 ANIM_COUNT=$(ls "$THEME"/anim-*.png | wc -l)
 echo "animation frames: $ANIM_COUNT at 1280x720"
 [ "$ANIM_COUNT" -ge 30 ] || { echo "FATAL: only $ANIM_COUNT animation frames came out of the video"; exit 1; }
 du -ch "$THEME"/anim-*.png | tail -1
 
-sudo tee "$THEME/mark.script" >/dev/null <<'SPLASH'
+# The frames are loaded as plain top-level globals, one per frame, and never into an
+# array. That is not a style choice: build 41 proved that an array element assigned
+# inside a function does not survive in this script engine. The theme drew its
+# background, the callback ran, and no image ever appeared, because
+# "global.img[i] = Image(...)" evaluates the image and then throws the assignment
+# away - including the one-image fallback, which is why the screen stayed empty.
+# Plain globals assigned at top level are exactly the shape the build 38 theme used,
+# and that one drew.
+SCRIPT="$WORK/mark.script.gen"
+{
+  cat <<'HEAD'
 # FOX OS boot splash: the owner's animation, played by plymouth.
 #
-# The first attempt drew nothing and left the screen on the framebuffer blob. The cause was a
-# for loop written with a global as its counter: this script engine only advances a loop when
-# the counter is a local, so the loop body never ran, no frame was ever loaded, and the theme
-# had nothing to draw. Everything here now follows the shape the vendor theme uses, because
-# that one is known to run in this engine: local loop counters, arrays filled by direct
-# assignment, and images loaded once.
-#
-# Rules this file keeps:
-#   * every frame is loaded and placed ONCE, at theme load;
-#   * the refresh callback only swaps the sprite's image when the frame index changes - it never
-#     calls Image(), never scales, never touches the filesystem;
-#   * the loop plays the clip, holds on the last frame (the lockup) for two seconds, then starts
-#     again, so the loop always lands on the lockup;
-#   * if the frames did not load, the theme falls back to the single 1280x720 lockup image, which
-#     is what build 38 showed and is known to draw.
+# Shape of this file, and why:
+#   * every frame is one plain global, assigned at top level, once, at theme load;
+#   * the refresh callback only swaps the sprite's image when the frame index
+#     changes - it never calls Image(), never scales, never touches the filesystem;
+#   * the loop plays the clip at his own cadence, holds on the last frame (the
+#     lockup) for two seconds, then starts again, so the loop always lands on it;
+#   * if any frame failed to load, the theme draws the single 1280x720 lockup
+#     instead, which is the picture build 38 shipped and is known to draw.
 Window.SetBackgroundTopColor(0.02, 0.02, 0.05);
 Window.SetBackgroundBottomColor(0.04, 0.05, 0.11);
 
-global.FRAMES = 32;
-global.TICKS_PER_FRAME = 9;     # the refresh runs at about 50 Hz, so 9 ticks is about 5.5 fps
-global.HOLD_TICKS = 100;        # two seconds on the lockup before the loop starts again
+global.TICKS_PER_FRAME = 3;
+global.HOLD_TICKS = 100;
 global.tick = 0;
 global.shown = -1;
 global.static_mode = 0;
-
-fun pad3(n) {
-  if (n < 10) return "00" + n;
-  if (n < 100) return "0" + n;
-  return "" + n;
+global.ok = 1;
+global.sprite = Sprite();
+HEAD
+  for i in $(seq 0 $((ANIM_COUNT - 1))); do
+    printf 'global.f%d = Image("anim-%03d.png");\n' "$i" "$i"
+  done
+  printf 'global.lockup = Image("f144.png");\n'
+  for i in $(seq 0 $((ANIM_COUNT - 1))); do
+    printf 'if (!global.f%d) global.ok = 0;\n' "$i"
+  done
+  cat <<'MID'
+global.FRAMES = __FRAMES__;
+if (!global.ok || !global.f0) {
+  global.static_mode = 1;
+  global.FRAMES = 1;
 }
 
 fun put(sprite, img, x, y) {
@@ -851,31 +862,11 @@ fun place(img) {
   put(global.sprite, img, (local.sw - img.GetWidth()) / 2, (local.sh - img.GetHeight()) / 2);
 }
 
-# load everything here, once
-global.loaded = 0;
-
-fun load_frames() {
-  for (local.i = 0; local.i < global.FRAMES; local.i++) {
-    global.img[local.i] = Image("anim-" + pad3(local.i) + ".png");
-    if (global.img[local.i]) global.loaded = global.loaded + 1;
-  }
-  # one missing frame is enough to distrust the set: fall back to the single lockup image
-  if (global.loaded != global.FRAMES) {
-    global.static_mode = 1;
-    global.FRAMES = 1;
-    global.loaded = 0;
-    global.img[0] = Image("f144.png");
-    if (global.img[0]) global.loaded = 1;
-  }
-}
-
-global.sprite = Sprite();
-
 fun refresh() {
   global.tick = global.tick + 1;
-  # a marker that cannot be missed in a screenshot and does not spoil the look: on the very
-  # first tick the background goes one shade lighter and stays there. If a take shows the darker
-  # shade, plymouth never called this function; if it shows the lighter one, the callback runs.
+  # proof that this function runs at all, and it costs one call: on the first tick the
+  # background goes one shade lighter and stays there. A take that shows the darker
+  # shade means plymouth never called this; the lighter shade means it did.
   if (global.tick == 1) {
     Window.SetBackgroundTopColor(0.03, 0.03, 0.09);
     Window.SetBackgroundBottomColor(0.05, 0.06, 0.16);
@@ -887,19 +878,34 @@ fun refresh() {
   if (local.i >= global.FRAMES) local.i = global.FRAMES - 1;
   if (local.i != global.shown) {
     global.shown = local.i;
-    place(global.img[local.i]);
+    place(image_at(local.i));
   }
 }
-
-load_frames();
-if (global.loaded > 0) {
+MID
+  echo 'fun image_at(i) {'
+  for i in $(seq 0 $((ANIM_COUNT - 1))); do
+    printf '  if (i == %d) return global.f%d;\n' "$i" "$i"
+  done
+  echo '  return global.f0;'
+  echo '}'
+  cat <<'TAIL'
+if (global.static_mode) {
   global.shown = 0;
-  place(global.img[0]);
+  place(global.lockup);
+} else {
+  global.shown = 0;
+  place(global.f0);
 }
 Plymouth.SetRefreshFunction(refresh);
-SPLASH
+TAIL
+} > "$SCRIPT"
+sed -i "s/^global.FRAMES = __FRAMES__;/global.FRAMES = $ANIM_COUNT;/" "$SCRIPT"
+grep -c . "$SCRIPT"
+grep -n 'global.FRAMES = ' "$SCRIPT"
+sudo install -m 0644 "$SCRIPT" "$THEME/mark.script"
+ls -l "$THEME/mark.script"
 # the script and the frames must agree: take the count from what ffmpeg just produced, so a
-# re-encoded video can never leave the theme animating the first 42 frames of 50
+# re-encoded video can never leave the theme animating only the first N frames
 sudo sed -i "s/^global.FRAMES = [0-9]*;/global.FRAMES = $ANIM_COUNT;/" "$THEME/mark.script"
 grep -n '^global.FRAMES' "$THEME/mark.script"
 sudo find "$THEME" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
