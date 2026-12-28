@@ -820,19 +820,32 @@ case "$SMAGIC" in
 esac
 echo "unpacking the source initramfs with: $DEC"
 $DEC "$SRC_INITRD" | sudo cpio -idm --quiet
-test -d usr/share/plymouth/themes/mark || { echo "FATAL: the source initramfs did not unpack (no theme directory)"; exit 1; }
-sudo cp "$WORK/mark.script.new" usr/share/plymouth/themes/mark/mark.script
-sudo mkdir -p etc/systemd/system/plymouth-start.service.d
-sudo cp "$R/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf" etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf
-ls -l etc/systemd/system/plymouth-start.service.d/ || true
+# everything below is relative to the initramfs root, which is this directory
+IR=$(pwd)
+echo "initramfs root: $IR"
+ls -d "$IR/usr/share/plymouth/themes/mark" || { echo "FATAL: the source initramfs did not unpack (no theme directory)"; exit 1; }
+sudo cp "$WORK/mark.script.new" "$IR/usr/share/plymouth/themes/mark/mark.script"
+ls -l "$IR/usr/share/plymouth/themes/mark/mark.script"
+# plymouthd is started by the initramfs copy of plymouth-start.service, so its debug drop-in
+# has to live inside this tree; the rootfs copy is only for a later start of the same unit
+sudo mkdir -p "$IR/etc/systemd/system/plymouth-start.service.d"
+sudo tee "$IR/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf" >/dev/null <<'UNIT'
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/plymouthd --mode=boot --pid-file=/run/plymouth/pid --attach-to-session --debug --debug-file=/run/plymouth.log
+UNIT
+ls -l "$IR/etc/systemd/system/plymouth-start.service.d/"
+cat "$IR/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf"
 
-sudo find usr/share/plymouth/themes/mark -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
-echo "frames kept in the initramfs: $(ls usr/share/plymouth/themes/mark/f*.png 2>/dev/null | wc -l)"
+sudo find "$IR/usr/share/plymouth/themes/mark" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
+echo "frames kept in the initramfs: $(ls "$IR"/usr/share/plymouth/themes/mark/f*.png 2>/dev/null | wc -l)"
 sudo sh -c 'find . | cpio -o -H newc --quiet' > "$WORK/casper-initrd"
 cd "$WORK"
 ls -l casper-initrd
 head -c 6 casper-initrd; echo " <- cpio magic (expect 070701)"
 [ "$(head -c 6 casper-initrd)" = "070701" ] || { echo "FATAL: the rebuilt initramfs is not a cpio archive"; exit 1; }
+echo "debug drop-in inside the rebuilt initramfs: $(grep -a -c '50-fox-debug.conf' casper-initrd || true)"
+echo "theme script inside the rebuilt initramfs: $(grep -a -c 'word_sprite' casper-initrd || true)"
 # write it into the tree as well: whichever path the repack reads, it reads the rebuild
 sudo cp "$WORK/casper-initrd" "$WORK/tree/casper/initrd"
 ls -l "$WORK/tree/casper/initrd"
