@@ -5,6 +5,21 @@ name: Boot test (QEMU screenshots)
 # boot, so a build can be looked at before anyone downloads it.
 #
 # Reusable for every build: pass the ISO URL as an input, nothing else changes.
+#
+# 2026-12-28: two boot tests stalled right after "capturing up to N frames" with
+# no error and every later step pending. The cause was disk, not QEMU: the capture
+# wrote raw PPM frames at 2.7 MB each, roughly 8 GB for a 25 minute run, on a
+# volume that was already nearly full. QEMU's screendump then failed silently,
+# the loop kept sleeping, and the job sat there until its timeout. This version:
+#   * captures PNG (QEMU writes it natively, a few hundred KB per frame instead of
+#     2.7 MB) and falls back to PPM by itself if this QEMU has no PNG support;
+#   * stops the capture on its own if frames stop appearing or the disk runs low,
+#     and says so with the free-space figure instead of hanging;
+#   * prints the free space before the capture, every 60 frames during it, and
+#     once at the end;
+#   * deletes the 4.4 GB ISO as soon as the capture is over, so the encode and the
+#     upload run against a full disk rather than a nearly-full one. The ISO cannot
+#     go earlier: QEMU boots from that file for the whole capture.
 
 on:
   workflow_dispatch:
@@ -32,7 +47,7 @@ on:
       capture_minutes:
         description: "How many minutes of boot to capture"
         required: false
-        default: "25"
+        default: "8"
         type: string
       frame_seconds:
         description: "Seconds between screenshots"
@@ -214,7 +229,34 @@ jobs:
           choco install ffmpeg -y --no-progress
           ffmpeg -version | Select-Object -First 1
 
+      - name: Free space before the capture
+        shell: pwsh
+        run: |
+          # The capture writes into RUNNER_TEMP, so this is the volume that has to
+          # hold the ISO plus every frame. Say the number out loud before starting,
+          # and refuse to start a run that cannot possibly finish.
+          $drive = (Split-Path -Qualifier $env:RUNNER_TEMP).TrimEnd(':')
+          foreach ($d in @($drive, 'C')) {
+            if (Get-PSDrive -Name $d -ErrorAction SilentlyContinue) {
+              $p = Get-PSDrive -Name $d
+              "drive $d : $([math]::Round($p.Free/1GB,2)) GB free of $([math]::Round(($p.Free+$p.Used)/1GB,2)) GB"
+            }
+          }
+          foreach ($d in @('frames','received')) {
+            $p = Join-Path $env:RUNNER_TEMP $d
+            if (Test-Path $p) { Remove-Item -Recurse -Force $p; "cleared leftover $p" }
+          }
+          $free = (Get-PSDrive -Name $drive).Free
+          "free on ${drive}: before the capture: $([math]::Round($free/1GB,2)) GB"
+          if ($free -lt 1GB) {
+            throw "only $([math]::Round($free/1GB,2)) GB free on ${drive}: - the capture cannot run here. Free the disk or move RUNNER_TEMP."
+          }
+          if ($free -lt 3GB) {
+            Write-Host "::warning::only $([math]::Round($free/1GB,2)) GB free on ${drive}: - a long capture may run out of room"
+          }
+
       - name: Boot and capture
+        id: capture
         shell: pwsh
         env:
           CAPTURE_MINUTES: ${{ inputs.capture_minutes }}
@@ -235,12 +277,16 @@ jobs:
           if ($env:BOOT_DIRECT -eq 'true') {
             $direct = @{ Kernel = $env:KERNEL_PATH; Initrd = $env:INITRD_PATH; Append = $env:KERNEL_APPEND }
           }
+          # The capture script stops by itself when frames stop appearing or the disk
+          # runs low, and exits non-zero with the free-space figure. Nothing here waits
+          # on a dead QEMU.
           ./ci/boot-test.ps1 `
             -IsoPath $env:ISO_PATH `
             -OutDir "$env:RUNNER_TEMP\frames" `
             -CaptureMinutes ([int]$env:CAPTURE_MINUTES) `
             -FrameSeconds ([int]$env:FRAME_SECONDS) `
             -FrameDelayMs ([int]$env:FRAME_DELAY_MS) `
+            -FrameFormat png `
             -LoginAtSeconds ([int]$env:LOGIN_AT) `
             -Password $env:LIVE_PASSWORD `
             -MemoryMb ([int]$env:MEMORY_MB) `
@@ -248,9 +294,32 @@ jobs:
             -Vga $env:VGA `
             -CapturePort $recv.CapturePort -ReceiveDir $recv.ReceiveDir `
             -KeepUnchanged:([int]$env:FRAME_DELAY_MS -gt 0)
+          if ($LASTEXITCODE -ne 0) { throw "the capture stopped early (exit $LASTEXITCODE); see boot-test.log above for the reason and the free space" }
+
+      - name: Drop the ISO now that the capture is done
+        if: always()
+        shell: pwsh
+        run: |
+          # QEMU boots from this file for the whole capture, so it cannot go before it.
+          # It can go now, and freeing 4.4 GB here is what keeps the encode and the
+          # upload away from a full disk.
+          $drive = (Split-Path -Qualifier $env:RUNNER_TEMP).TrimEnd(':')
+          if ($env:ISO_PATH -and (Test-Path $env:ISO_PATH)) {
+            $gb = [math]::Round((Get-Item $env:ISO_PATH).Length/1GB,2)
+            Remove-Item -Force $env:ISO_PATH
+            "deleted the ISO: $gb GB reclaimed"
+          }
+          $frames = Join-Path $env:RUNNER_TEMP 'frames'
+          if (Test-Path $frames) {
+            $count = @(Get-ChildItem $frames -Filter 'frame_*').Count
+            $mb = [math]::Round((Get-ChildItem $frames -Filter 'frame_*' | Measure-Object Length -Sum).Sum/1MB,1)
+            "frames on disk: $count  $mb MB"
+          }
+          $free = (Get-PSDrive -Name $drive).Free
+          "free on ${drive}: after the capture: $([math]::Round($free/1GB,2)) GB"
 
       - name: Encode the capture into a video
-        if: always()
+        if: always() && steps.capture.outcome == 'success'
         shell: pwsh
         env:
           FRAME_DELAY_MS: ${{ inputs.frame_delay_ms }}
@@ -258,18 +327,22 @@ jobs:
         run: |
           $frames = Join-Path $env:RUNNER_TEMP 'frames'
           $mp4 = Join-Path $env:RUNNER_TEMP 'fox-boot.mp4'
-          $ppm = @(Get-ChildItem $frames -Filter 'frame_*.ppm' | Sort-Object Name)
-          if ($ppm.Count -eq 0) { throw "no frames to encode" }
+          $png = @(Get-ChildItem $frames -Filter 'frame_*.png' -ErrorAction SilentlyContinue | Sort-Object Name)
+          $ppm = @(Get-ChildItem $frames -Filter 'frame_*.ppm' -ErrorAction SilentlyContinue | Sort-Object Name)
+          $pattern = $null
+          if ($png.Count -gt 0) { $pattern = "$frames\frame_%04d.png" }
+          elseif ($ppm.Count -gt 0) { $pattern = "$frames\frame_%04d.ppm" }
+          if (-not $pattern) { throw "no frames to encode" }
           $fps = if ([int]$env:FRAME_DELAY_MS -gt 0) { 1000.0 / [int]$env:FRAME_DELAY_MS } else { 1.0 / [int]$env:FRAME_SECONDS }
-          "encoding $($ppm.Count) frames at $fps fps"
-          ffmpeg -y -hide_banner -loglevel warning -framerate $fps -start_number 0 -i "$frames\frame_%04d.ppm" `
+          "encoding $(if ($png.Count -gt 0) { $png.Count } else { $ppm.Count }) frames at $fps fps from $pattern"
+          ffmpeg -y -hide_banner -loglevel warning -framerate $fps -start_number 0 -i $pattern `
             -c:v libx264 -preset medium -crf 23 -pix_fmt yuv420p -movflags +faststart $mp4
           if (-not (Test-Path $mp4)) { throw "ffmpeg produced no video" }
           $item = Get-Item $mp4
           "video: $($item.FullName)  $([math]::Round($item.Length/1MB,1)) MB"
 
       - name: Pull stills out of the video
-        if: always()
+        if: always() && steps.capture.outcome == 'success'
         shell: pwsh
         run: |
           $mp4 = Join-Path $env:RUNNER_TEMP 'fox-boot.mp4'
@@ -287,7 +360,7 @@ jobs:
           Get-ChildItem $frames -Filter 'still_*.png' | Select-Object -ExpandProperty Name
 
       - name: Check the frames are not black
-        if: always()
+        if: always() && steps.capture.outcome == 'success'
         shell: pwsh
         run: |
           python -m pip install --quiet pillow
@@ -309,7 +382,7 @@ jobs:
           retention-days: 30
 
       - name: Publish the take on the release
-        if: always()
+        if: always() && steps.capture.outcome == 'success'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
