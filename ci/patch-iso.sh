@@ -1,6 +1,6 @@
 #!/bin/bash
 # =============================================================================
-# FOX OS build-29: one visible assistant, FOX icons, FOX artwork, boot splash.
+# FOX OS build-30: a splash that actually paints, and no Horus left in app content.
 #
 # RULE THIS PATCH FOLLOWS (from the owner, verbatim intent):
 #   "remove every Horus or Mark logo and anything that belongs to Horus or Mark,
@@ -444,8 +444,13 @@ root = sys.argv[1]
 AR, FOX = '\u062d\u0648\u0631\u0633'.encode(), '\u0641\u0648\u0643\u0633'.encode()
 EN = [(b'Horus OS', b'FOX OS'), (b'HorusOS', b'FOX OS'), (b'HORUS OS', b'FOX OS'),
       (b'MARK OS', b'FOX OS'), (b'Mark OS', b'FOX OS'),
+      (b'MARK Store', b'FOX Store'), (b'MARK Snip', b'FOX Snip'),
+      (b'MARK Assistant', b'FOX Assistant'), (b'MARK Hub', b'FOX Hub'),
+      (b'Horus Store', b'FOX Store'), (b'Horus Snip', b'FOX Snip'),
+      (b'Horus Assistant', b'FOX Assistant'),
       (b'Horus', b'FOX'), (b'HORUS', b'FOX')]
 dirs = ['usr/share/applications', 'home/mizo/.local/share/applications', 'etc/skel/.local/share/applications',
+        'home/mizo/Desktop', 'etc/skel/Desktop', 'home/mizo/.config', 'etc/skel/.config',
         'usr/lib/horusos', 'usr/share/horusos', 'usr/local/bin', 'etc/xdg',
         'usr/share/plasma/layout-templates', 'usr/share/plasma/desktoptheme',
         'usr/share/sddm/themes', 'usr/share/v7x-store', 'usr/share/v7x-update',
@@ -480,6 +485,57 @@ for d in dirs:
 print('branding: text files changed', len(changed))
 for c in changed:
     print('   ', c)
+
+# The same Arabic word lives inside compiled files too: the desktop menu plugin,
+# the translation catalogues and the byte-code caches of the store and the updater.
+# Arabic horus -> FOX is the same number of bytes, so the replacement is safe inside
+# a .so, a .mo or a .pyc. English Horus is not the same length, so it is only touched
+# in text files, above.
+import glob
+AR_B, FOX_B = AR, FOX
+bin_dirs = ['usr/share/v7x-store', 'usr/share/v7x-update', 'usr/share/v7x-welcome',
+            'usr/lib/horusos', 'usr/share/horusos', 'usr/lib/horus-eye', 'usr/share/horus-eye',
+            'usr/share/locale', 'usr/lib/x86_64-linux-gnu/horusos', 'usr/bin', 'usr/libexec',
+            'home/mizo/Desktop', 'etc/skel/Desktop', 'home/mizo/.config', 'etc/skel/.config',
+            'var/lib/horusos', 'usr/share/plasma']
+bin_exts = ('.so', '.mo', '.pyc', '.qm', '.json', '.desktop', '.py', '.sh', '.txt', '.qml', '.js')
+bchanged = []
+for d in bin_dirs:
+    base = os.path.join(root, d)
+    if not os.path.isdir(base):
+        continue
+    for dirpath, dirnames, filenames in os.walk(base):
+        for fn in filenames:
+            if not fn.endswith(bin_exts):
+                continue
+            f = os.path.join(dirpath, fn)
+            try:
+                if os.path.getsize(f) > 8_000_000:
+                    continue
+                data = open(f, 'rb').read()
+            except Exception:
+                continue
+            if AR_B not in data:
+                continue
+            open(f, 'wb').write(data.replace(AR_B, FOX_B))
+            bchanged.append(os.path.relpath(f, root))
+print('compiled files with the Arabic name replaced:', len(bchanged))
+for c in bchanged:
+    print('   ', c)
+
+# byte-code caches would keep the old literal, and Python would keep using them
+purged = 0
+for d in bin_dirs:
+    base = os.path.join(root, d)
+    if not os.path.isdir(base):
+        continue
+    for dirpath, dirnames, filenames in os.walk(base):
+        if not dirpath.endswith('__pycache__'):
+            continue
+        for fn in filenames:
+            os.remove(os.path.join(dirpath, fn))
+            purged += 1
+print('byte-code files removed so the patched sources are recompiled:', purged)
 PY3
 
 say "10. the boot splash actually draws ($MODE)"
@@ -500,13 +556,11 @@ for i, line in enumerate(lines):
                 line = line.rstrip() + ' fox.capture=1'
             if 'console=ttyS0' not in line:
                 line = line.rstrip() + ' console=ttyS0,115200'
-            if 'plymouth.debug' not in line:
-                line = line.rstrip() + ' plymouth.debug'
         else:
             line = (line.replace(' console=ttyS0,115200', '')
                         .replace(' fox.tour=1', '')
-                        .replace(' fox.capture=1', '')
-                        .replace(' plymouth.debug', ''))
+                        .replace(' fox.capture=1', ''))
+        line = line.replace(' plymouth.debug', '')
         for extra in ('plymouth.ignore-serial-consoles', 'consoleblank=0'):
             if extra not in line:
                 line = line.rstrip() + ' ' + extra
@@ -519,6 +573,67 @@ for i, line in enumerate(lines):
         break
 p.write_text('\n'.join(lines))
 PY
+
+say "11. the boot splash: a theme that paints, in the image and in the initramfs"
+# The theme in build 29 painted its background colour and nothing else: mark.script
+# called Image() and Scale() inside the refresh callback, once per frame, so plymouth
+# never finished a frame. The sibling v7x theme in the same image documents the rule
+# against exactly that. The theme below loads one image at load time and only moves
+# the sprite afterwards, which is the cheapest thing plymouth's script engine can do.
+sudo apt-get install -y -qq cpio >/dev/null 2>&1 || true
+command -v cpio >/dev/null || { echo "FATAL: cpio is not available, cannot rebuild the initramfs"; exit 1; }
+THEME="$R/usr/share/plymouth/themes/mark"
+test -f "$THEME/f144.png" || { echo "FATAL: the splash lockup $THEME/f144.png is missing"; exit 1; }
+sudo tee "$THEME/mark.script" >/dev/null <<'SPLASH'
+# FOX OS boot splash.
+# One image, drawn once, positioned with arithmetic only. Nothing here loads or
+# scales an image after the theme is loaded: doing that per frame is what kept the
+# previous theme from ever finishing a frame.
+ImageDir = "/usr/share/plymouth/themes/mark";
+Window.SetBackgroundTopColor(0.02, 0.02, 0.05);
+Window.SetBackgroundBottomColor(0.04, 0.05, 0.11);
+
+logo = Image(ImageDir + "/f144.png");
+sprite = Sprite();
+sprite.SetImage(logo);
+placed = 0;
+
+fun centre () {
+  sw = Window.GetWidth();
+  sh = Window.GetHeight();
+  if (sw < 100) { sw = 1280; }
+  if (sh < 100) { sh = 720; }
+  w = logo.GetWidth();
+  h = logo.GetHeight();
+  if (w < 1) { w = 1280; }
+  if (h < 1) { h = 720; }
+  sprite.SetX((sw - w) / 2);
+  sprite.SetY((sh - h) / 2);
+  placed = 1;
+}
+
+fun refresh_callback () {
+  if (placed == 0) { centre(); }
+}
+Plymouth.SetRefreshFunction(refresh_callback);
+SPLASH
+sudo find "$THEME" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
+echo "frames kept in the image: $(ls "$THEME"/f*.png | wc -l)"
+grep -c . "$THEME/mark.script"
+
+say "11b. the splash that actually runs is the copy inside the initramfs"
+mkdir -p "$WORK/initrd"
+cd "$WORK/initrd"
+sudo cpio -idm --quiet < "$WORK/tree/casper/initrd"
+sudo cp "$THEME/mark.script" usr/share/plymouth/themes/mark/mark.script
+sudo find usr/share/plymouth/themes/mark -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
+echo "frames kept in the initramfs: $(ls usr/share/plymouth/themes/mark/f*.png 2>/dev/null | wc -l)"
+sudo sh -c 'find . | cpio -o -H newc --quiet' > "$WORK/casper-initrd"
+cd "$WORK"
+ls -l casper-initrd
+head -c 6 casper-initrd; echo " <- cpio magic (expect 070701)"
+[ "$(head -c 6 casper-initrd)" = "070701" ] || { echo "FATAL: the rebuilt initramfs is not a cpio archive"; exit 1; }
+rm -rf "$WORK/initrd"
 
 if [ "$MODE" = release ]; then
   say "10b. release: strip the test hooks"
@@ -546,6 +661,7 @@ say "rebuild the ISO"
 xorriso -indev mark-os.iso -outdev mark-os-new.iso \
   -map tree/casper/filesystem.squashfs /casper/filesystem.squashfs \
   -map tree/casper/filesystem.size /casper/filesystem.size \
+  -map "$WORK/casper-initrd" /casper/initrd \
   -map tree/boot/grub/grub.cfg /boot/grub/grub.cfg \
   -boot_image any replay -commit 2>&1 | tail -18
 ls -l mark-os-new.iso; md5sum mark-os-new.iso
