@@ -717,6 +717,69 @@ ls -l "$R/etc/systemd/user/" | grep -E 'v7x-update-check' || true
 echo "timer enablement links left: $(ls "$R/etc/systemd/user/timers.target.wants/" 2>/dev/null | grep -c v7x-update-check || true)"
 grep -n 'enabled\|new_apps' "$R/etc/horusos/update.conf" | head -6
 
+say "9d. no crash dialog on the desktop, and a probe that names what crashed"
+# Build 43 put a KDE crash notification on the desktop: a window headed "نظام الإبلاغ عن
+# الانهيار" with "خدمة الانهيار" and a line saying /usr/bin/python3.14 hit a fatal error.
+# That comes from drkonqi's coredump notifier, which names the interpreter and not the
+# service, so it tells the user nothing and tells us nothing. The notifications go; the
+# coredumps themselves stay, because they are how we find out what died, and a probe writes
+# the failed units and the coredump list to the serial console during a capture boot so the
+# next take names it.
+sudo mkdir -p "$R/etc/systemd/user" "$R/etc/systemd/system"
+for u in drkonqi-coredump-launcher.socket drkonqi-coredump-launcher@.service \
+         drkonqi-coredump-pickup.service drkonqi-coredump-cleanup.service; do
+  sudo rm -f "$R/etc/systemd/user/$u"
+  sudo ln -sfn /dev/null "$R/etc/systemd/user/$u"
+done
+for u in drkonqi-coredump-processor@.service; do
+  sudo rm -f "$R/etc/systemd/system/$u"
+  sudo ln -sfn /dev/null "$R/etc/systemd/system/$u"
+done
+sudo rm -f "$R/etc/systemd/user/sockets.target.wants/drkonqi-coredump-launcher.socket" \
+           "$R/etc/systemd/user/sockets.target.upholds/drkonqi-coredump-launcher.socket" \
+           "$R/etc/systemd/user/plasma-core.target.wants/drkonqi-coredump-pickup.service" \
+           "$R/etc/systemd/user/default.target.wants/drkonqi-coredump-cleanup.service" \
+           "$R/etc/systemd/system/systemd-coredump@.service.wants/drkonqi-coredump-processor@.service"
+ls -l "$R/etc/systemd/user/" | grep drkonqi || true
+ls -l "$R/etc/systemd/system/" | grep drkonqi || true
+sudo tee "$R/usr/local/bin/fox-crash-probe.sh" >/dev/null <<'PROBE'
+#!/bin/sh
+# FOX OS: on a capture boot, write what failed and what dumped core to the serial console, so
+# a take can name the process that crashed instead of only showing its dialog. Does nothing at
+# all on a normal boot: no fox.capture=1, no serial port, no work.
+grep -q 'fox.capture=1' /proc/cmdline || exit 0
+[ -c /dev/ttyS0 ] || exit 0
+U=mizo
+U_UID=$(id -u "$U" 2>/dev/null) || exit 0
+C=/dev/ttyS0
+for d in 60 120 240 300; do
+  sleep "$d"
+  {
+    echo "FOXCRASH: === sample after ${d}s"
+    runuser -u "$U" -- env XDG_RUNTIME_DIR="/run/user/$U_UID" \
+      systemctl --user list-units --state=failed --no-legend --no-pager 2>&1
+    echo "FOXCRASH: --- coredumps"
+    coredumpctl list --no-pager 2>/dev/null | tail -8
+  } >> "$C" 2>&1
+done
+PROBE
+sudo chmod 0755 "$R/usr/local/bin/fox-crash-probe.sh"
+sudo tee "$R/etc/systemd/system/fox-crash-probe.service" >/dev/null <<'PROBEUNIT'
+[Unit]
+Description=FOX OS crash probe for the boot take
+After=display-manager.service
+[Service]
+Type=simple
+ExecStart=-/usr/local/bin/fox-crash-probe.sh
+TimeoutStartSec=0
+Nice=10
+[Install]
+WantedBy=multi-user.target
+PROBEUNIT
+sudo mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
+sudo ln -sfn /etc/systemd/system/fox-crash-probe.service "$R/etc/systemd/system/multi-user.target.wants/fox-crash-probe.service"
+ls -l "$R/usr/local/bin/fox-crash-probe.sh" "$R/etc/systemd/system/fox-crash-probe.service" "$R/etc/systemd/system/multi-user.target.wants/fox-crash-probe.service"
+
 say "10. the kernel command line ($MODE)"
 # Two things decide whether plymouth shows anything at all:
 #   * which console /dev/console is. The kernel takes the LAST console= as /dev/console.
@@ -978,10 +1041,13 @@ def read_png(path):
 W, H = 1280, 720
 src, dst = sys.argv[1], sys.argv[2]
 sw, sh, sp = read_png(src)
-maxw, maxh = int(W*0.62), int(H*0.72)
-scale = min(maxw/sw, maxh/sh)
-tw, th = max(1, int(sw*scale)), max(1, int(sh*scale))
-ox, oy = (W-tw)//2, (H-th)//2 - int(H*0.02)
+# fill the screen: scale so the artwork covers the frame, then centre it and let the
+# overhang be cropped. The old version shrank the artwork to 62% of the width and left a
+# gradient border, which is the small box with a black edge that build 43 showed for two
+# minutes after plymouth quit.
+scale = max(W/sw, H/sh)
+tw, th = max(1, int(round(sw*scale))), max(1, int(round(sh*scale)))
+ox, oy = (W-tw)//2, (H-th)//2
 buf = bytearray(W*H*4)
 for y in range(H):
     t = y/(H-1)
