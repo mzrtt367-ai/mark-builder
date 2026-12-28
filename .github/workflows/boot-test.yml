@@ -12,12 +12,12 @@ on:
       release_tag:
         description: "Release tag whose assets are the ISO parts (private releases work)"
         required: false
-        default: "foxos-1.0-build-29"
+        default: "foxos-1.0-build-30"
         type: string
       parts:
         description: "Comma-separated asset names to fetch and concatenate, in order"
         required: false
-        default: "newpart-0,newpart-1,newpart-2,newpart-3,newpart-4,newpart-5,newpart-6,newpart-7"
+        default: ""
         type: string
       iso_url:
         description: "Or a single direct https URL of the whole ISO"
@@ -27,7 +27,7 @@ on:
       expected_md5:
         description: "md5 the assembled ISO must have (checked before booting)"
         required: false
-        default: "bc5ae803c33288e6dd739d7980572bc4"
+        default: ""
         type: string
       capture_minutes:
         description: "How many minutes of boot to capture"
@@ -103,7 +103,17 @@ jobs:
           EXPECTED_MD5: ${{ inputs.expected_md5 }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:PARTS) -and [string]::IsNullOrWhiteSpace($env:ISO_URL)) {
-            throw "Give either parts (asset names on a release) or iso_url."
+            if ([string]::IsNullOrWhiteSpace($env:RELEASE_TAG)) {
+              throw "Give parts, iso_url, or a release_tag to derive parts from."
+            }
+            Write-Host "parts was empty, deriving it from release $env:RELEASE_TAG"
+            $api = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/tags/$env:RELEASE_TAG"
+            $rel = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'fox-boot-test'; 'Accept' = 'application/vnd.github+json' }
+            $names = @($rel.assets | ForEach-Object { $_.name } | Where-Object { $_ -match '^newpart-[0-9]+$' } |
+              Sort-Object { [int](($_ -split '-')[-1]) })
+            if ($names.Count -eq 0) { throw "release $env:RELEASE_TAG has no newpart-* assets" }
+            $env:PARTS = ($names -join ',')
+            Write-Host "derived parts: $env:PARTS"
           }
           if (-not [string]::IsNullOrWhiteSpace($env:PARTS) -and [string]::IsNullOrWhiteSpace($env:RELEASE_TAG)) {
             throw "parts was given without release_tag."
