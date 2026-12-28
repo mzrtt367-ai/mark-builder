@@ -1142,6 +1142,8 @@ cat "$IR/etc/systemd/system/plymouth-start.service.d/50-fox-debug.conf"
 # must be anchored on $WORK or cp looks for initrd/root/... and finds nothing.
 THEME_R="$WORK/$R/usr/share/plymouth/themes/mark"
 test -f "$THEME_R/anim-000.png" || { echo "FATAL: the animation frames are not in $THEME_R"; exit 1; }
+# the unpacked initramfs may carry frames from an earlier cut: drop them, then copy this build's
+sudo rm -f "$IR/usr/share/plymouth/themes/mark/"anim-*.png
 sudo cp "$THEME_R/"anim-*.png "$IR/usr/share/plymouth/themes/mark/"
 echo "animation frames in the initramfs: $(ls "$IR"/usr/share/plymouth/themes/mark/anim-*.png 2>/dev/null | wc -l)"
 sudo find "$IR/usr/share/plymouth/themes/mark" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
@@ -1182,7 +1184,7 @@ ls -l casper-initrd
 head -c 6 casper-initrd; echo " <- cpio magic (expect 070701)"
 [ "$(head -c 6 casper-initrd)" = "070701" ] || { echo "FATAL: the rebuilt initramfs is not a cpio archive"; exit 1; }
 echo "debug drop-in inside the rebuilt initramfs: $(grep -a -c '50-fox-debug.conf' casper-initrd || true)"
-echo "theme script inside the rebuilt initramfs: $(grep -a -c 'word_sprite' casper-initrd || true)"
+echo "theme script inside the rebuilt initramfs: $(grep -a -c 'Plymouth.SetRefreshFunction' casper-initrd || true) refresh hook(s)"
 # write it into the tree as well: whichever path the repack reads, it reads the rebuild
 sudo cp "$WORK/casper-initrd" "$WORK/tree/casper/initrd"
 ls -l "$WORK/tree/casper/initrd"
@@ -1472,8 +1474,23 @@ xorriso -osirrox on -indev mark-os-new.iso -extract /casper/initrd "$WORK/check-
 ls -l "$WORK/check-initrd"
 md5sum "$WORK/casper-initrd" "$WORK/check-initrd"
 [ "$(head -c 6 "$WORK/check-initrd")" = "070701" ] || { echo "FATAL: the ISO carries an initramfs that is not our rebuild (magic is not 070701)"; exit 1; }
-grep -a -q 'word_sprite' "$WORK/check-initrd" || { echo "FATAL: the ISO initramfs does not contain the new theme script"; exit 1; }
-echo "the ISO initramfs is the rebuild and contains the new theme script"
+# Read the theme out of the initramfs the ISO actually carries and assert the properties we
+# care about, never a helper name: the script has to be there and be a real script, and the
+# animation frames have to be beside it. A renamed function cannot invalidate this.
+sudo rm -rf "$WORK/check-tree"
+mkdir -p "$WORK/check-tree"
+( cd "$WORK/check-tree" && sudo cpio -idm --quiet < "$WORK/check-initrd" ) 2>/dev/null || true
+CT="$WORK/check-tree/usr/share/plymouth/themes/mark"
+test -f "$CT/mark.script" || { echo "FATAL: the ISO initramfs has no theme script at $CT"; exit 1; }
+SCRIPT_BYTES=$(sudo stat -c%s "$CT/mark.script")
+[ "$SCRIPT_BYTES" -gt 2000 ] || { echo "FATAL: the theme script in the ISO initramfs is only $SCRIPT_BYTES bytes"; exit 1; }
+test -f "$CT/anim-000.png" || { echo "FATAL: the ISO initramfs has no anim-000.png beside the theme script"; exit 1; }
+CT_FRAMES=$(ls "$CT"/anim-*.png 2>/dev/null | wc -l)
+echo "theme script in the ISO initramfs: $SCRIPT_BYTES bytes, $CT_FRAMES animation frames beside it"
+[ "$CT_FRAMES" = "$ANIM_COUNT" ] || { echo "FATAL: the ISO initramfs carries $CT_FRAMES frames but this build cut $ANIM_COUNT"; exit 1; }
+grep -q 'Plymouth.SetRefreshFunction' "$CT/mark.script" || { echo "FATAL: the theme script in the ISO initramfs sets no refresh function"; exit 1; }
+echo "the ISO initramfs is the rebuild and carries this build's theme and frames"
+sudo rm -rf "$WORK/check-tree"
 say "boot records of the new ISO"
 xorriso -indev mark-os-new.iso -report_el_torito plain 2>&1 | head -12
 
