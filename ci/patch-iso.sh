@@ -708,7 +708,8 @@ cd "$WORK"
 ls -l casper-initrd
 head -c 6 casper-initrd; echo " <- cpio magic (expect 070701)"
 [ "$(head -c 6 casper-initrd)" = "070701" ] || { echo "FATAL: the rebuilt initramfs is not a cpio archive"; exit 1; }
-rm -rf "$WORK/initrd"
+# the unpacked initramfs is root-owned: cpio extracted it as root
+sudo rm -rf "$WORK/initrd"
 
 if [ "$MODE" = release ]; then
   say "10b. release: strip the test hooks"
