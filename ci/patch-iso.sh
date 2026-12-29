@@ -884,8 +884,24 @@ def main():
     dev = struct.pack('80sHHHHI', b'fox-lock-test', 0x03, 0x1, 0x1, 0x1, 0)
     dev += b'\0' * (64 * 4 * 4)
     os.write(fd, dev)
+    started = time.time()
     fcntl.ioctl(fd, UI_DEV_CREATE)
-    time.sleep(2.0)  # let the compositor pick the new keyboard up
+    # Build 48 typed two seconds after creating the device and the lock screen never showed a
+    # password field, so the keystrokes went nowhere: the compositor had not opened the new
+    # event node yet. Wait until the kernel lists the device, then give the compositor longer,
+    # and print how long each wait took.
+    listed = False
+    while time.time() - started < 20:
+        try:
+            with open('/proc/bus/input/devices') as f:
+                if 'fox-lock-test' in f.read():
+                    listed = True
+                    break
+        except OSError:
+            pass
+        time.sleep(0.5)
+    print('device listed by the kernel: %s after %.1fs' % (listed, time.time() - started), flush=True)
+    time.sleep(5.0)
 
     def emit(kind, code, value):
         os.write(fd, struct.pack('llHHi', 0, 0, kind, code, value))
@@ -947,14 +963,40 @@ say "session: ${SID:-none} after $((n * 5))s"
 [ -n "$SID" ] || { say "no session, giving up"; exit 0; }
 say "holding 600s before the lock"
 sleep 600
+locked_hint() { loginctl show-session "$SID" -p LockedHint --value 2>/dev/null || echo unknown; }
+say "input devices the kernel knows: $(grep -c Handlers /proc/bus/input/devices 2>/dev/null || true)"
+say "locked hint before the lock: $(locked_hint)"
+say "password state: $(runuser -u "$U" -- passwd -S "$U" 2>&1 | head -1)"
 say "locking now"
 loginctl lock-sessions >>"$C" 2>&1 || say "loginctl lock-sessions failed"
-runuser -u "$U" -- env XDG_RUNTIME_DIR="/run/user/$U_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$U_UID/bus"   dbus-send --session --type=method_call --dest=org.freedesktop.ScreenSaver /ScreenSaver   org.freedesktop.ScreenSaver.Lock >>"$C" 2>&1 || say "dbus lock call failed"
-say "lock requested, holding 30s"
+runuser -u "$U" -- env XDG_RUNTIME_DIR="/run/user/$U_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$U_UID/bus" dbus-send --session --type=method_call --dest=org.freedesktop.ScreenSaver /ScreenSaver org.freedesktop.ScreenSaver.Lock >>"$C" 2>&1 || say "dbus lock call failed"
+sleep 5
+say "locked hint after the lock: $(locked_hint)"
+say "holding 30s"
 sleep 30
 if [ -e /dev/uinput ]; then
-  say "typing the password"
-  python3 /usr/local/bin/fox-type.py "$PASS" >>"$C" 2>&1 || say "typing failed"
+  # Build 48 typed once, printed that it had, and the lock screen stayed up with no password
+  # field on it, so the keys never arrived. Type again until the session says it is unlocked,
+  # and write down what the session says after each attempt.
+  attempt=0
+  while [ "$attempt" -lt 3 ]; do
+    attempt=$((attempt + 1))
+    say "typing attempt $attempt of 3 through uinput"
+    python3 /usr/local/bin/fox-type.py "$PASS" >>"$C" 2>&1 || say "attempt $attempt: the typing script failed"
+    sleep 10
+    say "locked hint after attempt $attempt: $(locked_hint)"
+    [ "$(locked_hint)" = "no" ] && break
+  done
+  if [ "$(locked_hint)" != "no" ] && command -v ydotool >/dev/null 2>&1; then
+    say "uinput did not open it; ydotool is installed here, trying that"
+    # ydotool needs its daemon, and nothing in this image starts one, so start it here.
+    (ydotoold >>"$C" 2>&1 &)
+    sleep 4
+    ydotool type "$PASS" >>"$C" 2>&1 || say "ydotool type failed"
+    ydotool key 28:1 28:0 >>"$C" 2>&1 || say "ydotool key failed"
+    sleep 10
+    say "locked hint after ydotool: $(locked_hint)"
+  fi
 else
   say "no uinput: cannot type, the take will only show the lock screen appearing"
 fi
