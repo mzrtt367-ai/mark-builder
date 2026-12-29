@@ -290,6 +290,12 @@ for ($n = 0; $n -lt $total; $n++) {
     if ($tail -match 'unlocked by the typed password' -or $tail -match 'after the dbus unlock, locked hint: no') {
       $lockTyped = $true
       Log "the guest opened the session itself, the monitor stays quiet"
+    } elseif ($tail -match 'typing the password through uinput') {
+      # The guest's own lock test is typing the password through uinput. Two typists on one field
+      # is what broke the first attempt in builds 56 and 57: both started in the same second, the
+      # field held eight characters instead of four, and the submit was rejected. One typist only.
+      $lockTyped = $true
+      Log "the guest is typing the password itself, the monitor stays quiet"
     } elseif ($lockReadyAt -gt 0 -and ($sw.Elapsed.TotalSeconds - $lockReadyAt) -ge $LockTypeDelaySeconds) {
       if ([string]::IsNullOrWhiteSpace($Password)) {
         Log "WARNING: the session locked and no password was given to type"
