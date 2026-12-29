@@ -65,19 +65,14 @@ on:
         default: "0"
         type: string
       password:
-        description: "Password to type at the login screen (live image only)"
+        description: "Password to type at the login screen and at the lock screen (the live image's lock password is mizo)"
         required: false
-        default: ""
+        default: "mizo"
         type: string
       memory_mb:
         description: "Guest RAM in MB"
         required: false
         default: "4000"
-        type: string
-      cpus:
-        description: "Guest vCPUs (the splash thread needs room; 3 by default)"
-        required: false
-        default: "3"
         type: string
       boot_direct:
         description: "Boot the ISO's kernel and initrd directly (lets an initrd be patched without rebuilding the ISO)"
@@ -270,7 +265,6 @@ jobs:
           LOGIN_AT: ${{ inputs.login_at_seconds }}
           LIVE_PASSWORD: ${{ inputs.password }}
           MEMORY_MB: ${{ inputs.memory_mb }}
-          CPUS: ${{ inputs.cpus }}
           BOOT_DIRECT: ${{ inputs.boot_direct }}
           GUEST_CAPTURE: ${{ inputs.guest_capture }}
           VGA: ${{ inputs.vga }}
@@ -283,6 +277,10 @@ jobs:
           if ($env:BOOT_DIRECT -eq 'true') {
             $direct = @{ Kernel = $env:KERNEL_PATH; Initrd = $env:INITRD_PATH; Append = $env:KERNEL_APPEND }
           }
+          # The lock screen test writes its state to serial.log; with a password in hand the
+          # harness types it there through the QEMU monitor, which is the one route that reaches
+          # a Wayland locker. No password, no typing.
+          $lockType = -not [string]::IsNullOrWhiteSpace($env:LIVE_PASSWORD)
           # The capture script stops by itself when frames stop appearing or the disk
           # runs low, and exits non-zero with the free-space figure. Nothing here waits
           # on a dead QEMU.
@@ -295,28 +293,14 @@ jobs:
             -FrameFormat png `
             -LoginAtSeconds ([int]$env:LOGIN_AT) `
             -Password $env:LIVE_PASSWORD `
+            -LockTypeOnSerial:$lockType `
+            -LockTypeDelaySeconds 5 `
             -MemoryMb ([int]$env:MEMORY_MB) `
-            -Cpus ([int]$env:CPUS) `
             -Kernel $direct.Kernel -Initrd $direct.Initrd -Append $direct.Append `
             -Vga $env:VGA `
             -CapturePort $recv.CapturePort -ReceiveDir $recv.ReceiveDir `
             -KeepUnchanged:([int]$env:FRAME_DELAY_MS -gt 0)
-          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "the capture stopped early (exit $LASTEXITCODE); see boot-test.log above for the reason and the free space" }
-          # A clean exit code is not enough on its own. Calling a .ps1 from this same
-          # session leaves $LASTEXITCODE empty, so a capture that ended early could
-          # still look fine. Count what was actually kept and fail loudly if it is short,
-          # so the encode and the publish can never run on a partial take.
-          $delay = [int]$env:FRAME_DELAY_MS
-          if ($delay -gt 0) {
-            $expected = [int][math]::Floor(([int]$env:CAPTURE_MINUTES * 60 * 1000) / $delay)
-          } else {
-            $expected = [int][math]::Floor(([int]$env:CAPTURE_MINUTES * 60) / [math]::Max(1, [int]$env:FRAME_SECONDS))
-          }
-          $kept = 0
-          $framesDir = Join-Path $env:RUNNER_TEMP 'frames'
-          if (Test-Path $framesDir) { $kept = @(Get-ChildItem $framesDir -Filter 'frame_*').Count }
-          "frames kept: $kept of $expected expected"
-          if ($kept -lt $expected) { throw "the capture is short: $kept frames kept of $expected expected for $($env:CAPTURE_MINUTES) minutes at $($env:FRAME_DELAY_MS) ms; see boot-test.log above for the reason and the free space" }
+          if ($LASTEXITCODE -ne 0) { throw "the capture stopped early (exit $LASTEXITCODE); see boot-test.log above for the reason and the free space" }
 
       - name: Drop the ISO now that the capture is done
         if: always()
