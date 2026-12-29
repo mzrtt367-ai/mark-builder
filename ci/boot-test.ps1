@@ -296,6 +296,12 @@ for ($n = 0; $n -lt $total; $n++) {
         $lockTyped = $true
       } else {
         Log "typing the lock password through the QEMU monitor"
+        # One throwaway BackSpace first. A hidden field that has just taken focus can eat the
+        # keystroke that follows it, which costs one character of the password and makes the rest
+        # of the typing look like a wrong password. On an empty field BackSpace changes nothing,
+        # so this is insurance either way and never a character of its own.
+        Send-Key 'backspace'
+        Start-Sleep -Milliseconds 400
         Send-Text $Password
         Send-Key 'ret'
         $lockTyped = $true
