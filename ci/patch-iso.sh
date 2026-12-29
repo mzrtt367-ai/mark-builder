@@ -30,12 +30,27 @@ say() { printf '\n=== %s\n' "$*"; }
 # vendor's type is anything other than a foreground type.
 plymouth_dropin() {
   root="$1"
-  unit="$root/usr/lib/systemd/system/plymouth-start.service"
-  vtype=$(grep -E '^Type=' "$unit" 2>/dev/null | head -1 | cut -d= -f2)
+  unit=""
+  for cand in "$root/usr/lib/systemd/system/plymouth-start.service" \
+              "$root/lib/systemd/system/plymouth-start.service" \
+              "$root/etc/systemd/system/plymouth-start.service"; do
+    if [ -f "$cand" ]; then unit="$cand"; break; fi
+  done
+  if [ -z "$unit" ]; then
+    # This initramfs is an initramfs-tools one: no systemd units at all, and its plymouthd is
+    # started by scripts/init-premount/plymouth without --debug, so there is nothing here to
+    # edit. Skipping is correct, and it is not a failure.
+    echo "no plymouth-start.service under $root (initramfs-tools initramfs): drop-in skipped"
+    return 0
+  fi
+  # sed, not grep: every probe in this function has to survive a missing or unexpected file,
+  # because the build dies on any nonzero status under pipefail, and a probe that cannot match
+  # is not a build failure.
+  vtype=$(sed -n 's/^Type=//p' "$unit" 2>/dev/null | head -1)
   echo "vendor plymouth-start.service in $root:"
-  grep -E '^(Type|RemainAfterExit|ExecStart|ExecStartPost)=' "$unit" 2>/dev/null || echo "  (unit not found)"
+  sed -n '/^\(Type\|RemainAfterExit\|ExecStart\|ExecStartPost\)=/p' "$unit" 2>/dev/null | head -20
   drop_type=""
-  case "$vtype" in
+  case "${vtype:-}" in
     simple|exec|notify|idle) drop_type="" ;;
     *) drop_type="Type=simple" ;;
   esac
@@ -198,7 +213,7 @@ sudo install -m 0755 "$GITHUB_WORKSPACE/ci/fox-capture-upload.sh" "$R/usr/local/
 # has a screen to draw on, which makes /dev/console the VGA console: point the reports
 # at the serial port explicitly so they still land in serial.log and never on the splash.
 sudo sed -i 's|^C=/dev/console$|C=/dev/ttyS0|' "$R/usr/local/bin/fox-capture.sh"
-grep -n '^C=' "$R/usr/local/bin/fox-capture.sh"
+grep -n '^C=' "$R/usr/local/bin/fox-capture.sh" || echo "  (the capture script has no C= line)" 
 head -3 "$R/usr/local/bin/fox-capture.sh"
 
 say "3b. the live user owns his own home"
@@ -254,7 +269,7 @@ WallpaperPlugin=org.kde.image
 Image=file:///usr/share/wallpapers/FoxOSRidge/
 EOF
 test -f "$R/usr/share/wallpapers/FoxOSRidge/metadata.json" || { echo "FATAL: the FoxOSRidge wallpaper package is not in the image"; exit 1; }
-grep -q 'KPackageStructure' "$R/usr/share/wallpapers/FoxOSRidge/metadata.json" && echo "FoxOSRidge is a wallpaper package the picker can list"
+grep -q 'KPackageStructure' "$R/usr/share/wallpapers/FoxOSRidge/metadata.json" && echo "FoxOSRidge is a wallpaper package the picker can list" || echo "  (FoxOSRidge has no KPackageStructure: the picker may not list it)" 
 cat "$R/etc/xdg/kscreenlockerrc"
 
 say "4d. the FOX OS wordmark, regenerated from the splash lockup"
@@ -1330,7 +1345,7 @@ Plymouth.SetRefreshFunction(refresh);
 MID2
 } > "$SCRIPT"
 sed -i "s/^FRAMES = __FRAMES__;/FRAMES = $ANIM_COUNT;/" "$SCRIPT"
-grep -c . "$SCRIPT"
+grep -c . "$SCRIPT" || true
 grep -n '^FRAMES = ' "$SCRIPT"
 sudo install -m 0644 "$SCRIPT" "$THEME/mark.script"
 ls -l "$THEME/mark.script"
@@ -1341,7 +1356,7 @@ grep -n '^FRAMES = ' "$THEME/mark.script"
 sudo find "$THEME" -maxdepth 1 -name 'f*.png' ! -name 'f144.png' -delete
 echo "frames kept in the image: $(ls "$THEME"/f*.png | wc -l)"
 echo "animation frames kept in the image: $(ls "$THEME"/anim-*.png | wc -l)"
-grep -c . "$THEME/mark.script"
+grep -c . "$THEME/mark.script" || true
 # the initramfs has its own plymouth-start.service, so the drop-in has to exist there as well
 plymouth_dropin "$R"
 # ---------------------------------------------------------------------------------------
