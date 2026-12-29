@@ -161,6 +161,23 @@ function Send-Key([string]$k) {
   Start-Sleep -Milliseconds 60
 }
 
+function Read-SerialTail([string]$path, [int]$maxBytes = 4096) {
+  # QEMU holds serial.log open for writing for the whole capture, so the reader must share
+  # both read and write or the guest's next write fails. Nothing here may throw into the
+  # capture loop, so every failure returns an empty string.
+  try {
+    $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+      $len = $fs.Length
+      $start = [Math]::Max([long]0, $len - $maxBytes)
+      $fs.Position = $start
+      $buf = New-Object byte[] ($len - $start)
+      $read = $fs.Read($buf, 0, $buf.Length)
+      return [Text.Encoding]::UTF8.GetString($buf, 0, $read)
+    } finally { $fs.Dispose() }
+  } catch { return '' }
+}
+
 function Send-Text([string]$text) {
   # QEMU's sendkey takes key names, so map the characters a password can hold. Anything
   # unmapped is skipped rather than typed as a wrong key.
@@ -174,10 +191,15 @@ function Send-Text([string]$text) {
     '}' = 'shift-bracket_right'
   }
   foreach ($ch in $text.ToCharArray()) {
-    $c = [string]$ch
-    if ($named.ContainsKey($c)) { Send-Key $named[$c] }
-    elseif ($c -cmatch '^[a-z0-9]$') { Send-Key $c }
-    elseif ($c -cmatch '^[A-Z]$') { Send-Key ('shift-' + $c.ToLower()) }
+    try {
+      $c = [string]$ch
+      if ($named.ContainsKey($c)) { Send-Key $named[$c] }
+      elseif ($c -cmatch '^[a-z0-9]$') { Send-Key $c }
+      elseif ($c -cmatch '^[A-Z]$') { Send-Key ('shift-' + $c.ToLower()) }
+    } catch {
+      Log "WARNING: could not send one key: $($_.Exception.Message)"
+      return
+    }
   }
 }
 
@@ -258,9 +280,9 @@ for ($n = 0; $n -lt $total; $n++) {
   # The lock screen: the guest's own lock test writes its state to serial.log, so the harness
   # reads it there instead of guessing a time. It types once, only if the guest has not already
   # opened the session itself, and it says so in the log either way.
-  if ($LockTypeOnSerial -and -not $lockTyped -and (Test-Path $serial)) {
-    $tail = ''
-    try { $tail = (Get-Content -Path $serial -Tail 60 -ErrorAction Stop) -join "`n" } catch { $tail = '' }
+  if ($LockTypeOnSerial -and -not $lockTyped -and ($n % 5) -eq 0 -and (Test-Path $serial)) {
+    try {
+    $tail = Read-SerialTail $serial 4096
     if ($tail -match 'locked hint after the lock: yes' -and $lockReadyAt -eq 0) {
       $lockReadyAt = $sw.Elapsed.TotalSeconds
       Log "lock seen in serial.log at $([math]::Round($lockReadyAt)) s"
@@ -279,6 +301,9 @@ for ($n = 0; $n -lt $total; $n++) {
         $lockTyped = $true
         Log "lock password sent at $([math]::Round($sw.Elapsed.TotalSeconds)) s"
       }
+    }
+    } catch {
+      Log "WARNING: the lock typing block failed, the capture continues: $($_.Exception.Message)"
     }
   }
 
@@ -315,3 +340,7 @@ if ($frames.Count -eq 0) {
   Log "ERROR: no frames captured"
   exit 1
 }
+# Exit with an explicit code. A script that falls off its end leaves $LASTEXITCODE at whatever
+# the last native command returned, or $null when there was none, and the workflow's
+# `$LASTEXITCODE -ne 0` guard then reads $null as a failure and throws away a complete capture.
+exit 0
