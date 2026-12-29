@@ -256,6 +256,12 @@ EOF
 # image, which is why the lock screen drew nothing but the clock. /etc/xdg outranks the
 # vendor directory, so the default lives here; ~/.config outranks /etc/xdg, so a wallpaper
 # chosen in System Settings still wins and is never written back over.
+#
+# Which picture: the owner picked FoxOSShadowHead ("FOX OS - Shadow Head") from three stills of
+# this scene on 2026-12-29, with two conditions: the vendor scene itself unchanged, and a FOX
+# wallpaper that is not the desktop's. The desktop is FoxOSRidge (the Nova layout script), so
+# Ridge is not eligible here, and Shadow Head is the darkest of the FOX set - the scene's white
+# and teal text keeps the contrast the vendor's night sky gave it.
 sudo tee "$R/etc/xdg/kscreenlockerrc" >/dev/null <<EOF
 [Daemon]
 Autolock=false
@@ -266,10 +272,16 @@ LockOnResume=false
 WallpaperPlugin=org.kde.image
 
 [Greeter][Wallpaper][org.kde.image][General]
-Image=file:///usr/share/wallpapers/FoxOSRidge/
+Image=file:///usr/share/wallpapers/FoxOSShadowHead/
 EOF
-test -f "$R/usr/share/wallpapers/FoxOSRidge/metadata.json" || { echo "FATAL: the FoxOSRidge wallpaper package is not in the image"; exit 1; }
-grep -q 'KPackageStructure' "$R/usr/share/wallpapers/FoxOSRidge/metadata.json" && echo "FoxOSRidge is a wallpaper package the picker can list" || echo "  (FoxOSRidge has no KPackageStructure: the picker may not list it)" 
+test -f "$R/usr/share/wallpapers/FoxOSShadowHead/metadata.json" || { echo "FATAL: the FoxOSShadowHead wallpaper package is not in the image"; exit 1; }
+test -f "$R/usr/share/wallpapers/FoxOSShadowHead/contents/images/1920x1080.png" || { echo "FATAL: FoxOSShadowHead has no 1920x1080 image"; exit 1; }
+grep -q 'KPackageStructure' "$R/usr/share/wallpapers/FoxOSShadowHead/metadata.json" && echo "FoxOSShadowHead is a wallpaper package the picker can list" || echo "  (FoxOSShadowHead has no KPackageStructure: the picker may not list it)"
+if grep -q 'FoxOSRidge' "$R/etc/xdg/kscreenlockerrc"; then
+  echo "FATAL: the lock wallpaper is still the desktop Ridge"
+  exit 1
+fi
+echo "lock wallpaper FoxOSShadowHead, desktop stays FoxOSRidge" 
 cat "$R/etc/xdg/kscreenlockerrc"
 
 say "4d. the FOX OS wordmark, regenerated from the splash lockup"
@@ -987,13 +999,15 @@ Needed because the lock screen is Wayland-native: xdotool cannot reach it, and t
 ships no typing tool. /dev/uinput is the kernel interface every compositor accepts, and
 python3 is already in the image, so this needs no package and no network.
 """
-import fcntl, os, struct, sys, time
+import fcntl, glob, os, struct, subprocess, sys, time
 
 EV_SYN, EV_KEY = 0, 1
 UI_SET_EVBIT = 0x40045564
 UI_SET_KEYBIT = 0x40045565
 UI_DEV_CREATE = 0x5501
 ENTER = 28
+# a name a compositor has no reason to filter: the kernel will list it like any keyboard
+DEVNAME = 'AT Translated Set 2 keyboard'
 KEYS = {
     'a': 30, 'b': 48, 'c': 46, 'd': 32, 'e': 18, 'f': 33, 'g': 34, 'h': 35, 'i': 23,
     'j': 36, 'k': 37, 'l': 38, 'm': 50, 'n': 49, 'o': 24, 'p': 25, 'q': 16, 'r': 19,
@@ -1014,27 +1028,41 @@ def main():
             pass
     # struct uinput_user_dev: name[80], input_id (bus, vendor, product, version),
     # ff_effects_max, then absmax/absmin/absfuzz/absflat, 64 ints each.
-    dev = struct.pack('80sHHHHI', b'fox-lock-test', 0x03, 0x1, 0x1, 0x1, 0)
+    dev = struct.pack('80sHHHHI', DEVNAME.encode(), 0x03, 0x1, 0x1, 0x1, 0)
     dev += b'\0' * (64 * 4 * 4)
     os.write(fd, dev)
     started = time.time()
     fcntl.ioctl(fd, UI_DEV_CREATE)
-    # Build 48 typed two seconds after creating the device and the lock screen never showed a
-    # password field, so the keystrokes went nowhere: the compositor had not opened the new
-    # event node yet. Wait until the kernel lists the device, then give the compositor longer,
-    # and print how long each wait took.
-    listed = False
-    while time.time() - started < 20:
-        try:
-            with open('/proc/bus/input/devices') as f:
-                if 'fox-lock-test' in f.read():
-                    listed = True
-                    break
-        except OSError:
-            pass
-        time.sleep(0.5)
-    print('device listed by the kernel: %s after %.1fs' % (listed, time.time() - started), flush=True)
-    time.sleep(5.0)
+    # A uinput node only reaches the compositor once udev has tagged it: libinput's udev backend
+    # ignores an input node without ID_INPUT_KEYBOARD, which is why build 49 created the device,
+    # typed, and the lock screen never moved. Trigger udev, wait for the tag, and print what the
+    # kernel and udev say about the node so the log shows which of the two failed.
+    os.system('udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1')
+    os.system('udevadm settle -t 10 >/dev/null 2>&1')
+    node, tagged = None, False
+    while time.time() - started < 25:
+        for ev in sorted(glob.glob('/dev/input/event*')):
+            try:
+                name = open('/sys/class/input/%s/device/name' % os.path.basename(ev)).read().strip()
+            except OSError:
+                continue
+            if name != DEVNAME:
+                continue
+            node = ev
+            try:
+                props = subprocess.run(['udevadm', 'info', '--query=property', '--name', ev],
+                                       capture_output=True, text=True, timeout=10).stdout
+            except Exception:
+                props = ''
+            if 'ID_INPUT_KEYBOARD=1' in props:
+                tagged = True
+                break
+        if node and tagged:
+            break
+        os.system('udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1')
+        time.sleep(1.0)
+    print('device node: %s, udev keyboard tag: %s after %.1fs' % (node, tagged, time.time() - started), flush=True)
+    time.sleep(2.0)
 
     def emit(kind, code, value):
         os.write(fd, struct.pack('llHHi', 0, 0, kind, code, value))
@@ -1105,13 +1133,35 @@ loginctl lock-sessions >>"$C" 2>&1 || say "loginctl lock-sessions failed"
 runuser -u "$U" -- env XDG_RUNTIME_DIR="/run/user/$U_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$U_UID/bus" dbus-send --session --type=method_call --dest=org.freedesktop.ScreenSaver /ScreenSaver org.freedesktop.ScreenSaver.Lock >>"$C" 2>&1 || say "dbus lock call failed"
 sleep 5
 say "locked hint after the lock: $(locked_hint)"
-say "holding 30s"
-sleep 30
-# The synthetic keyboard is gone on purpose. Three uinput attempts and a ydotool fallback left the
-# session locked in build 49 while the greeter never saw a single keystroke, and that is the
-# emulator's seat, not the image. What a take can prove instead is that the stored credential really
-# is the password, checked before the screen is locked, through pam_unix where the system allows it
-# and against the shadow entry always.
+# Which lock screen is on the glass, and why. The theme falls back silently: LockScreen.qml logs
+# one line and shows the stock lock screen instead, and nothing in the take can see the journal.
+# So put the line, and the state of the files it depends on, on the serial console.
+LS=/usr/share/plasma/shells/org.kde.plasma.desktop/contents/lockscreen
+say "divert entries for the lock screen: $(dpkg-divert --list 2>/dev/null | grep -c lockscreen)"
+say "LockScreen.qml asks for FoxLock: $(grep -c 'horusos/FoxLock.qml' "$LS/LockScreen.qml" 2>/dev/null || echo 0)"
+say "LockScreen.qml: $(ls -l "$LS/LockScreen.qml" 2>/dev/null | awk '{print $5" bytes, "$6" "$7" "$8}')"
+say "horusos/: $(ls "$LS/horusos" 2>/dev/null | tr '\n' ' ')"
+say "greeter process: $(pgrep -a -f kscreenlocker 2>/dev/null | head -2 | tr '\n' '|')"
+say "locker journal lines follow"
+journalctl -b --no-pager -o cat 2>/dev/null | grep -i -E 'FOX OS lock screen|horusLock|FoxLock|QQml|qml:|fallback|built-in locker' | tail -40 | sed 's/^/    /' >> "$C"
+say "journal lines done"
+sleep 3
+# The password box and the unlock. The scene draws its own pill as soon as it loads, so a keystroke
+# is only needed to open the session. uinput is the one route this image has; build 49 failed
+# because the device reached the kernel but not the compositor, so the typer now triggers udev and
+# waits for the keyboard tag before it types.
+say "typing the password through uinput"
+python3 /usr/local/bin/fox-type.py "$PASS" 2>&1 | while read -r l; do say "  $l"; done
+sleep 6
+say "locked hint after typing: $(locked_hint)"
+if [ "$(locked_hint)" = "yes" ]; then
+  say "first attempt left it locked, typing again"
+  python3 /usr/local/bin/fox-type.py "$PASS" 2>&1 | while read -r l; do say "  $l"; done
+  sleep 6
+  say "locked hint after the second typing: $(locked_hint)"
+fi
+# Whatever the keyboard did, the stored credential is the password: checked before the screen is
+# locked, through pam_unix where the system allows it and against the shadow entry always.
 say "password checks for $U"
 if command -v pamtester >/dev/null 2>&1; then
   if printf '%s\n' "$PASS" | timeout 20 pamtester login "$U" authenticate >/dev/null 2>&1; then
@@ -1144,7 +1194,16 @@ case "${SH:-}" in
   "")  say "password check shadow hash: no shadow entry for $U" ;;
   *)   say "password check shadow hash: not sha512-crypt, not compared here" ;;
 esac
-say "left locked; unlocking from a real keyboard is the human test"
+if [ "$(locked_hint)" = "yes" ]; then
+  say "still locked: the password box and the unlock stay a human test"
+  # so the rest of the take is not one stuck frame, release the lock through the session's own
+  # screen saver interface. This is not the password and is logged as such.
+  runuser -u "$U" -- env XDG_RUNTIME_DIR="/run/user/$U_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$U_UID/bus" dbus-send --session --type=method_call --dest=org.freedesktop.ScreenSaver /ScreenSaver org.freedesktop.ScreenSaver.SetActive boolean:false >>"$C" 2>&1 || say "dbus unlock call failed"
+  sleep 5
+  say "after the dbus unlock, locked hint: $(locked_hint)"
+else
+  say "unlocked by the typed password"
+fi
 say "done"
 LOCKTEST
 sudo sed -i "s|__PASS__|$NEWPASS|" "$R/usr/local/bin/fox-lock-test.sh"
