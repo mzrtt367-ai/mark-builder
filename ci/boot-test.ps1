@@ -23,9 +23,13 @@ param(
   [string]$FrameFormat = 'png',
   [int]$LoginAtSeconds = 0,
   [string]$Password = '',
+  # Type the password at the lock screen when serial.log says the session locked. This is the
+  # only route that reaches a Wayland lock screen: sendkey injects at the emulated keyboard,
+  # below the guest's input stack, so the locker cannot tell it from real hardware.
+  [switch]$LockTypeOnSerial,
+  [int]$LockTypeDelaySeconds = 5,
   [switch]$KeepUnchanged,
   [int]$MemoryMb = 3000,
-  [int]$Cpus = 3,
   [string]$Vga = 'std',
   [int]$MonitorPort = 5555,
   [string]$Kernel = '',
@@ -63,7 +67,7 @@ Log "iso:  $IsoPath ($([math]::Round((Get-Item $IsoPath).Length / 1GB, 2)) GB)"
 $qemuArgs = @(
   '-accel', 'tcg',
   '-m', "$MemoryMb",
-  '-smp', "$Cpus",
+  '-smp', '2',
   '-vga', $Vga
 )
 # Direct kernel boot lets a candidate kernel or initrd be tried without rebuilding
@@ -157,6 +161,26 @@ function Send-Key([string]$k) {
   Start-Sleep -Milliseconds 60
 }
 
+function Send-Text([string]$text) {
+  # QEMU's sendkey takes key names, so map the characters a password can hold. Anything
+  # unmapped is skipped rather than typed as a wrong key.
+  $named = @{
+    ' ' = 'spc'; '!' = 'shift-1'; '@' = 'shift-2'; '#' = 'shift-3'; '$' = 'shift-4'
+    '%' = 'shift-5'; '^' = 'shift-6'; '&' = 'shift-7'; '*' = 'shift-8'; '(' = 'shift-9'
+    ')' = 'shift-0'; '-' = 'minus'; '_' = 'shift-minus'; '=' = 'equal'; '+' = 'shift-equal'
+    '.' = 'dot'; ',' = 'comma'; '/' = 'slash'; '\' = 'backslash'; ';' = 'semicolon'
+    ':' = 'shift-semicolon'; "'" = 'apostrophe'; '"' = 'shift-apostrophe'
+    '[' = 'bracket_left'; ']' = 'bracket_right'; '{' = 'shift-bracket_left'
+    '}' = 'shift-bracket_right'
+  }
+  foreach ($ch in $text.ToCharArray()) {
+    $c = [string]$ch
+    if ($named.ContainsKey($c)) { Send-Key $named[$c] }
+    elseif ($c -cmatch '^[a-z0-9]$') { Send-Key $c }
+    elseif ($c -cmatch '^[A-Z]$') { Send-Key ('shift-' + $c.ToLower()) }
+  }
+}
+
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $prevHash = ''
 $kept = 0
@@ -164,6 +188,8 @@ $dropped = 0
 $missing = 0
 $loggedIn = $false
 $fmtChecked = $false
+$lockTyped = $false
+$lockReadyAt = 0.0
 $abort = ''
 for ($n = 0; $n -lt $total; $n++) {
   $file = Join-Path $OutDir ("frame_{0:d4}.{1}" -f $n, $ext)
@@ -223,17 +249,37 @@ for ($n = 0; $n -lt $total; $n++) {
 
   if (-not $loggedIn -and $LoginAtSeconds -gt 0 -and $sw.Elapsed.TotalSeconds -ge $LoginAtSeconds) {
     Log "typing the password at $([math]::Round($sw.Elapsed.TotalSeconds)) s"
-    foreach ($ch in $Password.ToCharArray()) {
-      $key = switch ($ch) {
-        '0' { '0' }; '1' { '1' }; '2' { '2' }; '3' { '3' }; '4' { '4' }
-        '5' { '5' }; '6' { '6' }; '7' { '7' }; '8' { '8' }; '9' { '9' }
-        default { $null }
-      }
-      if ($key) { Send-Key $key }
-    }
+    Send-Text $Password
     Send-Key 'ret'
     $loggedIn = $true
     Log "password sent"
+  }
+
+  # The lock screen: the guest's own lock test writes its state to serial.log, so the harness
+  # reads it there instead of guessing a time. It types once, only if the guest has not already
+  # opened the session itself, and it says so in the log either way.
+  if ($LockTypeOnSerial -and -not $lockTyped -and (Test-Path $serial)) {
+    $tail = ''
+    try { $tail = (Get-Content -Path $serial -Tail 60 -ErrorAction Stop) -join "`n" } catch { $tail = '' }
+    if ($tail -match 'locked hint after the lock: yes' -and $lockReadyAt -eq 0) {
+      $lockReadyAt = $sw.Elapsed.TotalSeconds
+      Log "lock seen in serial.log at $([math]::Round($lockReadyAt)) s"
+    }
+    if ($tail -match 'unlocked by the typed password' -or $tail -match 'after the dbus unlock, locked hint: no') {
+      $lockTyped = $true
+      Log "the guest opened the session itself, the monitor stays quiet"
+    } elseif ($lockReadyAt -gt 0 -and ($sw.Elapsed.TotalSeconds - $lockReadyAt) -ge $LockTypeDelaySeconds) {
+      if ([string]::IsNullOrWhiteSpace($Password)) {
+        Log "WARNING: the session locked and no password was given to type"
+        $lockTyped = $true
+      } else {
+        Log "typing the lock password through the QEMU monitor"
+        Send-Text $Password
+        Send-Key 'ret'
+        $lockTyped = $true
+        Log "lock password sent at $([math]::Round($sw.Elapsed.TotalSeconds)) s"
+      }
+    }
   }
 
   $elapsed = $sw.Elapsed.TotalMilliseconds
