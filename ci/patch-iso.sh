@@ -1107,32 +1107,44 @@ sleep 5
 say "locked hint after the lock: $(locked_hint)"
 say "holding 30s"
 sleep 30
-if [ -e /dev/uinput ]; then
-  # Build 48 typed once, printed that it had, and the lock screen stayed up with no password
-  # field on it, so the keys never arrived. Type again until the session says it is unlocked,
-  # and write down what the session says after each attempt.
-  attempt=0
-  while [ "$attempt" -lt 3 ]; do
-    attempt=$((attempt + 1))
-    say "typing attempt $attempt of 3 through uinput"
-    python3 /usr/local/bin/fox-type.py "$PASS" >>"$C" 2>&1 || say "attempt $attempt: the typing script failed"
-    sleep 10
-    say "locked hint after attempt $attempt: $(locked_hint)"
-    [ "$(locked_hint)" = "no" ] && break
-  done
-  if [ "$(locked_hint)" != "no" ] && command -v ydotool >/dev/null 2>&1; then
-    say "uinput did not open it; ydotool is installed here, trying that"
-    # ydotool needs its daemon, and nothing in this image starts one, so start it here.
-    (ydotoold >>"$C" 2>&1 &)
-    sleep 4
-    ydotool type "$PASS" >>"$C" 2>&1 || say "ydotool type failed"
-    ydotool key 28:1 28:0 >>"$C" 2>&1 || say "ydotool key failed"
-    sleep 10
-    say "locked hint after ydotool: $(locked_hint)"
+# The synthetic keyboard is gone on purpose. Three uinput attempts and a ydotool fallback left the
+# session locked in build 49 while the greeter never saw a single keystroke, and that is the
+# emulator's seat, not the image. What a take can prove instead is that the stored credential really
+# is the password, checked before the screen is locked, through pam_unix where the system allows it
+# and against the shadow entry always.
+say "password checks for $U"
+if command -v pamtester >/dev/null 2>&1; then
+  if printf '%s\n' "$PASS" | timeout 20 pamtester login "$U" authenticate >/dev/null 2>&1; then
+    say "password check pamtester service login: PASS"
+  else
+    say "password check pamtester service login: FAIL"
   fi
 else
-  say "no uinput: cannot type, the take will only show the lock screen appearing"
+  say "password check pamtester: not installed in this image"
 fi
+# su goes through /etc/pam.d/su and pam_unix, the same module the greeter's pam_unix stack uses.
+if printf '%s\n' "$PASS" | timeout 20 runuser -u "$U" -- su "$U" -c true >/dev/null 2>&1; then
+  say "password check su through pam_unix: PASS"
+else
+  say "password check su through pam_unix: FAIL or su wanted a terminal"
+fi
+# And the credential itself: the greeter's pam_unix ends up comparing crypt() of what is typed with
+# this hash, so a match here is the same comparison PAM makes.
+SH=$(grep "^${U}:" /etc/shadow 2>/dev/null | cut -d: -f2)
+case "${SH:-}" in
+  \$6\$*)
+    SALT=${SH#\$6\$}
+    SALT=${SALT%%\$*}
+    if [ "$(openssl passwd -6 -salt "$SALT" "$PASS" 2>/dev/null)" = "$SH" ]; then
+      say "password check shadow hash sha512-crypt: PASS"
+    else
+      say "password check shadow hash sha512-crypt: FAIL"
+    fi
+    ;;
+  "")  say "password check shadow hash: no shadow entry for $U" ;;
+  *)   say "password check shadow hash: not sha512-crypt, not compared here" ;;
+esac
+say "left locked; unlocking from a real keyboard is the human test"
 say "done"
 LOCKTEST
 sudo sed -i "s|__PASS__|$NEWPASS|" "$R/usr/local/bin/fox-lock-test.sh"
