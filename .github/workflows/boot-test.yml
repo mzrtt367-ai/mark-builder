@@ -300,7 +300,11 @@ jobs:
             -Vga $env:VGA `
             -CapturePort $recv.CapturePort -ReceiveDir $recv.ReceiveDir `
             -KeepUnchanged:([int]$env:FRAME_DELAY_MS -gt 0)
-          if ($LASTEXITCODE -ne 0) { throw "the capture stopped early (exit $LASTEXITCODE); see boot-test.log above for the reason and the free space" }
+          # A script run in this session leaves $LASTEXITCODE at the last native command's code,
+          # or $null when there was none, and $null -ne 0 is true in PowerShell: that is how a
+          # complete capture (1920 frames, 20 files pushed) once threw its own take away.
+          $code = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
+          if ($code -ne 0) { throw "the capture stopped early (exit $code); see boot-test.log above for the reason and the free space" }
 
       - name: Drop the ISO now that the capture is done
         if: always()
