@@ -64,5 +64,16 @@ jobs:
           xorriso --version | head -1
           unsquashfs -version | head -1
 
+      - name: Fetch the fox-desktop package from the private release
+        env:
+          GH_TOKEN: ${{ secrets.MARK_GH_TOKEN }}
+        run: |
+          mkdir -p ci-assets
+          gh release download fox-desktop-0.9.18 \
+            --repo mzrtt367-ai/fox-desktop \
+            -p 'FOX-0.9.18-linux-amd64.deb' \
+            -D ci-assets/
+          ls -l ci-assets/
+
       - name: Rebuild and publish
         run: bash ci/patch-iso.sh
