@@ -1,4 +1,4 @@
 #!/bin/bash
-# The current patch (v106 fast3) is stored in this directory under the name GitHub's upload page gave it.
+# The current patch (v106 fast4) is stored in this directory under the name GitHub's upload page gave it.
 # The build workflow runs `bash ci/patch-iso.sh`, so this hands over to the real file.
-exec bash "$(dirname "$0")/patch-iso-106-fast3-27f50d25.sh" "$@"
+exec bash "$(dirname "$0")/patch-iso-106-fast4-8bc69dc0.sh" "$@"
