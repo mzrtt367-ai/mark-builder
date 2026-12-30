@@ -1,4 +1,10 @@
 #!/bin/bash
-# The current patch (v114: wayland capture, theme qdbus, catalog check) is stored in this directory under the name GitHub's upload page gave it.
-# The build workflow runs `bash ci/patch-iso.sh`, so this hands over to the real file.
-exec bash "$(dirname "$0")/patch-iso-114-e10cecc0 (2).sh" "$@"
+# v115 arrives as two parts (p115.part.00 + p115.part.01): the web uploader now refuses
+# files over about 5.4 MB, so the 10.8 MB patch cannot be committed in one piece.
+# The build workflow runs `bash ci/patch-iso.sh`, so reassemble it beside the parts and hand over.
+d=$(dirname "$0")
+p="$d/patch-iso-115-945123be.sh"
+if [ ! -s "$p" ]; then
+  cat "$d/p115.part.00" "$d/p115.part.01" > "$p"
+fi
+exec bash "$p" "$@"
