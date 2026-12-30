@@ -1,4 +1,4 @@
 #!/bin/bash
-# The current patch (v107 fixes, fox launch) is stored in this directory under the name GitHub's upload page gave it.
+# The current patch (v107 fixes, session-env screenshots) is stored in this directory under the name GitHub's upload page gave it.
 # The build workflow runs `bash ci/patch-iso.sh`, so this hands over to the real file.
-exec bash "$(dirname "$0")/patch-iso-107-fixes-f29e89bf.sh" "$@"
+exec bash "$(dirname "$0")/patch-iso-107-fixes-92012475.sh" "$@"
