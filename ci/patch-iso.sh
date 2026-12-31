@@ -1,10 +1,10 @@
 #!/bin/bash
-# v133 arrives as 12 parts (p133k00..p133k11): the web uploader refuses larger single commits, so the
+# v134 arrives as 12 parts (p134k00..p134k11): the web uploader refuses larger single commits, so the
 # 11.3 MB patch is split into 1 MB pieces.
 # The build workflow runs `bash ci/patch-iso.sh`, so reassemble it beside the parts and hand over.
 d=$(dirname "$0")
-p="$d/patch-iso-133-a1b7c3d9.sh"
+p="$d/patch-iso-134-8d7a821a.sh"
 if [ ! -s "$p" ]; then
-  cat "$d"/p133k* > "$p"
+  cat "$d"/p134k* > "$p"
 fi
 exec bash "$p" "$@"
